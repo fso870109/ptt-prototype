@@ -844,6 +844,11 @@ async function api(req, res, p, url) {
   // ----- 平台後台（平台管理員）-----
   if (p.startsWith('/api/platform/')) {
     if (!isPlatform(me)) return json(res, 403, { error: 'forbidden', message: '需要平台管理員權限' });
+    if (p === '/api/platform/ip-check' && method === 'GET') {
+      // 平台管理員用：檢查伺服器看到的來源位址（只回傳呼叫者自己的連線資訊）
+      const h = req.headers;
+      return json(res, 200, { ip: clientIp(req), xff: String(h['x-forwarded-for'] || ''), cfConnectingIp: String(h['cf-connecting-ip'] || ''), trueClientIp: String(h['true-client-ip'] || ''), xRealIp: String(h['x-real-ip'] || ''), remote: String(req.socket.remoteAddress || '') });
+    }
     return await platformApi(req, res, p, method, me);
   }
 
