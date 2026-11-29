@@ -27,6 +27,11 @@ const MAX_TALK_MS = Math.max(5000, Math.min(300000, +process.env.MAX_TALK_MS || 
 const TALK_COOLDOWN_MS = Math.max(0, Math.min(30000, process.env.TALK_COOLDOWN_MS !== undefined ? +process.env.TALK_COOLDOWN_MS : 3000));
 const TALK_MODES = ['hold', 'lock', 'vox'];
 const STALL_MS = 3000;
+const BYTES_PER_MS = SAMPLE_RATE * 2 / 1000; // 16kHz 16-bit 單聲道 = 每毫秒 32 bytes
+const MAX_FRAME_BYTES = 16000;               // 一包最多約 0.5 秒音訊
+const AUDIO_BURST_MS = 3000;                 // 允許比即時多送 3 秒（含聲控的預錄音）
+/** 令牌桶限速：rate = 每秒補充數，burst = 上限 */
+function takeToken(b, rate, burst) { const t = Date.now(); b.t = Math.min(burst, b.t + (t - b.at) / 1000 * rate); b.at = t; if (b.t < 1) return false; b.t -= 1; return true; }
 const SESSION_DAYS = 30;
 
 // 頻道角色：主管 > 一般 > 只聽（只聽不能講）；警報中的發送者 = 100（最高）
@@ -218,7 +223,7 @@ function channelsFor(u) {
     return { id: c.id, name: c.name, open: !!c.open, myRole: r, myRoleLabel: CH_ROLES[r].label, canTalk: CH_ROLES[r].talk, online: membersOf(c.id).length, last: lt ? lt.ts : 0, lastTalk: lt || null };
   });
 }
-function pushChannels(id) { const u = userById(id); if (u) sendUser(id, { t: 'channels', channels: channelsFor(u) }); }
+function pushChannels(id) { const u = viewerOf(id); if (u) sendUser(id, { t: 'channels', channels: channelsFor(u) }); }
 function pushChannelsAll() { for (const id of online.keys()) pushChannels(id); }
 function dmSummaries(userId) {
   return [...lastTalk.entries()].filter(([c]) => isDm(c) && dmParts(c).includes(userId)).map(([conv, m]) => {
@@ -291,7 +296,7 @@ function endFloor(conv, reason, extra = {}) {
     }).catch(e => console.error('[calllog]', e.message));
   }
   broadcastConv(conv, { t: 'talk_end', conv, streamId: f.streamId, from: f.userId, reason, mode: f.mode, lastTalk: info, ...extra });
-  if (info && !isDm(conv)) for (const id of online.keys()) { const u = userById(id); if (u && roleIn(u, chById(conv))) sendUser(id, { t: 'channel_activity', channel: conv, last: info.ts, lastTalk: info }); }
+  if (info && !isDm(conv)) for (const id of online.keys()) { const u = viewerOf(id); if (u && roleIn(u, chById(conv))) sendUser(id, { t: 'channel_activity', channel: conv, last: info.ts, lastTalk: info }); }
 }
 
 // ---------- 位置可見範圍 ----------
@@ -334,7 +339,8 @@ function alertsVisibleTo(u) {
 function startAlert(u, m) {
   let a = activeAlertOf(u.id);
   const ch = channelOf(u.id);
-  const pos = (typeof m.lat === 'number' && typeof m.lng === 'number') ? { lat: m.lat, lng: m.lng, acc: m.acc || null } : (locations.get(u.id) ? { lat: locations.get(u.id).lat, lng: locations.get(u.id).lng, acc: locations.get(u.id).acc } : { lat: null, lng: null, acc: null });
+  const okPos = Number.isFinite(m.lat) && Number.isFinite(m.lng) && Math.abs(m.lat) <= 90 && Math.abs(m.lng) <= 180;
+  const pos = okPos ? { lat: m.lat, lng: m.lng, acc: Number.isFinite(+m.acc) ? Math.round(+m.acc) : null } : (locations.get(u.id) ? { lat: locations.get(u.id).lat, lng: locations.get(u.id).lng, acc: locations.get(u.id).acc } : { lat: null, lng: null, acc: null });
   if (!a) { a = { id: 'a' + uid(6), userId: u.id, name: u.displayName, orgId: orgIdOf(u), channel: ch, channelName: chById(ch)?.name || '', ts: now(), notified: new Set(), ...pos }; alerts.set(a.id, a); }
   else Object.assign(a, pos);
   if (pos.lat != null) { locations.set(u.id, { ...(locations.get(u.id) || {}), lat: pos.lat, lng: pos.lng, acc: pos.acc, ts: now() }); }
@@ -382,8 +388,11 @@ async function notifyTalkStart(conv, fromUser, streamId) {
   }
 }
 function inviteAbsUrl(req, code) {
-  const proto = String(req.headers['x-forwarded-proto'] || 'http').split(',')[0].trim();
-  const host = req.headers['x-forwarded-host'] || req.headers.host || 'localhost';
+  if (process.env.PUBLIC_URL) return process.env.PUBLIC_URL.replace(/\/$/, '') + '/join?code=' + encodeURIComponent(code);
+  let proto = String(req.headers['x-forwarded-proto'] || 'http').split(',')[0].trim().toLowerCase();
+  if (proto !== 'https') proto = 'http';
+  let host = String(req.headers['x-forwarded-host'] || req.headers.host || 'localhost').split(',')[0].trim();
+  if (!/^[A-Za-z0-9.-]+(:\d{1,5})?$/.test(host)) host = 'localhost';
   return proto + '://' + host + '/join?code=' + encodeURIComponent(code);
 }
 async function qrSvg(text) {
@@ -402,7 +411,20 @@ function cors(res) {
   res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, PUT, DELETE, OPTIONS');
 }
-function json(res, code, obj) { cors(res); res.writeHead(code, { 'Content-Type': MIME['.json'], 'Cache-Control': 'no-store' }); res.end(JSON.stringify(obj)); }
+function json(res, code, obj) { cors(res); res.writeHead(code, { 'Content-Type': MIME['.json'], 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' }); res.end(JSON.stringify(obj)); }
+// 網頁的安全標頭：只允許載入本站的程式碼；地圖圖磚來自 OpenStreetMap；禁止被別的網站嵌入（防點擊劫持）
+const CSP = [
+  "default-src 'self'", "script-src 'self'", "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data: blob: https://*.tile.openstreetmap.org https://tile.openstreetmap.org",
+  "connect-src 'self' ws: wss:", "media-src 'self' blob:", "worker-src 'self'", "manifest-src 'self'",
+  "object-src 'none'", "base-uri 'self'", "form-action 'self'", "frame-ancestors 'none'"
+].join('; ');
+function securityHeaders(req) {
+  const h = { 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'strict-origin-when-cross-origin', 'X-Frame-Options': 'DENY',
+    'Permissions-Policy': 'microphone=(self), geolocation=(self), camera=(self)', 'Content-Security-Policy': CSP };
+  if (String(req.headers['x-forwarded-proto'] || '').startsWith('https')) h['Strict-Transport-Security'] = 'max-age=15552000';
+  return h;
+}
 function readBody(req, max = 20000) {
   return new Promise((resolve) => {
     let size = 0; const chunks = [];
@@ -411,9 +433,22 @@ function readBody(req, max = 20000) {
   });
 }
 function bearer(req) { const h = req.headers.authorization || ''; return h.startsWith('Bearer ') ? h.slice(7) : ''; }
+// 登入防暴力破解：同一 IP+帳號 10 次、同一帳號（不分 IP）30 次、同一 IP（不分帳號）100 次失敗，就鎖 10–15 分鐘
 const loginFails = new Map(); // key -> {n, until}
-function rateLimited(key) { const r = loginFails.get(key); return r && r.n >= 10 && r.until > now(); }
-function noteFail(key) { const r = loginFails.get(key) || { n: 0, until: 0 }; if (r.until < now()) r.n = 0; r.n++; r.until = now() + 10 * 60e3; loginFails.set(key, r); }
+const LOGIN_LIMITS = [[/^ipu:/, 10, 10 * 60e3], [/^usr:/, 30, 15 * 60e3], [/^ip:/, 100, 15 * 60e3], [/^pw:/, 10, 10 * 60e3], [/^reg:/, 20, 60 * 60e3]];
+function limitOf(k) { for (const [re, n, ms] of LOGIN_LIMITS) if (re.test(k)) return [n, ms]; return [10, 10 * 60e3]; }
+function loginKeys(key) {
+  if (typeof key !== 'string' || !key.includes('|')) return [key];
+  const i = key.indexOf('|'); const ip = key.slice(0, i), un = key.slice(i + 1);
+  return ['ipu:' + key, 'usr:' + un, 'ip:' + ip];
+}
+function rateLimited(key) { return loginKeys(key).some(k => { const r = loginFails.get(k); return r && r.n >= limitOf(k)[0] && r.until > now(); }); }
+function noteFail(key) {
+  for (const k of loginKeys(key)) { const r = loginFails.get(k) || { n: 0, until: 0 }; if (r.until < now()) r.n = 0; r.n++; r.until = now() + limitOf(k)[1]; loginFails.set(k, r); }
+}
+function clearFails(key) { loginFails.delete('ipu:' + key); }
+setInterval(() => { for (const [k, r] of loginFails) if (r.until < now()) loginFails.delete(k); }, 60e3).unref();
+function clientIp(req) { return String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim(); }
 
 const extra = createExtra({
   json, readBody, cors, uid, now, store, reports, callLog, media,
@@ -421,7 +456,7 @@ const extra = createExtra({
   publicUser, nameOf, roleIn, canAccess, isOrgManager, isPlatform, isDispatcher,
   seatCount, seatLimit, orgUsable, validUsername, cleanName, A, Orgs,
   revokeSessions, kick, locations, online, broadcastOnline, pushChannelsAll,
-  upsertPttPush, removePttPush, inviteAbsUrl, qrSvg
+  upsertPttPush, removePttPush, inviteAbsUrl, qrSvg, rateLimited, noteFail, clientIp
 });
 
 
@@ -497,7 +532,7 @@ async function platformApi(req, res, p, method, me) {
     D().orgs.push(org);
     D().channels.unshift({ id: Orgs.lobbyId(org.id), name: '大廳', open: true, members: {}, orgId: org.id, system: 'lobby', createdAt: now() });
     if (adminUsername) {
-      adminUser = { id: 'u' + uid(6), username: adminUsername, displayName: cleanName(b.adminDisplayName) || adminUsername, role: 'org_admin', orgId: org.id, passHash: A.hashPassword(adminPassword), createdAt: now() };
+      adminUser = { id: 'u' + uid(6), username: adminUsername, displayName: cleanName(b.adminDisplayName) || adminUsername, role: 'org_admin', orgId: org.id, passHash: await A.hashPw(adminPassword), createdAt: now() };
       D().users.push(adminUser);
     }
     await store.save();
@@ -548,7 +583,9 @@ async function platformApi(req, res, p, method, me) {
     if (seatCount(org.id) >= seatLimit(org)) return json(res, 403, { error: 'seat_limit', message: '已達人數上限' });
     let password = b.password ? String(b.password) : A.genPassword(); const generated = !b.password;
     if (password.length < 8) return json(res, 400, { error: 'weak_password', message: '密碼至少 8 個字元' });
-    const u = { id: 'u' + uid(6), username, displayName: cleanName(b.displayName) || username, role: 'org_admin', orgId: org.id, passHash: A.hashPassword(password), createdAt: now() };
+    const passHash = await A.hashPw(password);
+    if (userByName(username, org.id)) return json(res, 409, { error: 'exists', message: '帳號已存在' });
+    const u = { id: 'u' + uid(6), username, displayName: cleanName(b.displayName) || username, role: 'org_admin', orgId: org.id, passHash, createdAt: now() };
     D().users.push(u); await store.save();
     return json(res, 201, { user: publicUser(u), password: generated ? password : undefined });
   }
@@ -558,26 +595,27 @@ async function platformApi(req, res, p, method, me) {
 async function api(req, res, p, url) {
   const method = req.method;
   if (p === '/api/health') {
-    const ms = await media.stats();
-    return json(res, 200, { ok: true, storage: store.kind, online: onlineList().length, channels: D().channels.length, users: D().users.length, orgs: D().orgs.length, activeTalks: floors.size, maxTalkMs: MAX_TALK_MS, talkCooldownMs: TALK_COOLDOWN_MS, talkModes: TALK_MODES, activeAlerts: alerts.size, dispatchQueue: dispatchQueue.size, storesAudio: false, serverStt: false, messages: ms.messages, photos: ms.photos, photoBytes: ms.photoBytes, photoRetentionDays: PHOTO_RETENTION_MS / 864e5, photoQuotaBytes: PHOTO_QUOTA_BYTES, reportsRetentionDays: 90, callLogRetentionDays: 90, apns: Apns.enabled() });
+    // 健康檢查會被 Render 頻繁呼叫：不查資料庫（讓 Neon 閒置時能休眠、省免費額度），也不公開使用者／公司數量
+    return json(res, 200, { ok: true, storage: store.kind, maxTalkMs: MAX_TALK_MS, talkCooldownMs: TALK_COOLDOWN_MS, talkModes: TALK_MODES, storesAudio: false, serverStt: false, photoRetentionDays: PHOTO_RETENTION_MS / 864e5, photoQuotaBytes: PHOTO_QUOTA_BYTES, reportsRetentionDays: 90, callLogRetentionDays: 90, apns: Apns.enabled() });
   }
   if (await extra.publicApi(req, res, p, method)) return;
   if (p === '/api/login' && method === 'POST') {
     const b = await readBody(req); if (!b) return json(res, 400, { error: 'bad_request' });
-    const ip = (req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
-    const key = ip + '|' + String(b.username || '').toLowerCase();
+    const ip = clientIp(req);
+    const key = ip + '|' + String(b.username || '').toLowerCase().slice(0, 64);
     if (rateLimited(key)) return json(res, 429, { error: 'too_many_attempts', message: '嘗試次數過多，請 10 分鐘後再試' });
     const code = Orgs.normCode(b.org || b.orgCode);
     if (!code) return json(res, 400, { error: 'need_org', message: '請輸入公司代碼' });
     let scopeOrgId = null, u = null;
     if (code === Orgs.PLATFORM_CODE) {
       u = userByName(b.username, null);
-      if (!u || u.role !== 'admin' || !A.verifyPassword(b.password || '', u.passHash)) { noteFail(key); return json(res, 401, { error: 'invalid_credentials', message: '帳號或密碼錯誤' }); }
+      const pwOk = await A.verifyPw(b.password || '', u && u.passHash);
+      if (!u || u.role !== 'admin' || !pwOk) { noteFail(key); return json(res, 401, { error: 'invalid_credentials', message: '帳號或密碼錯誤' }); }
       if (u.disabled) return json(res, 403, { error: 'disabled', message: '此帳號已停用' });
       scopeOrgId = null;
     } else {
       const org = orgByCode(code);
-      if (!org) { noteFail(key); return json(res, 401, { error: 'invalid_credentials', message: '帳號或密碼錯誤' }); }
+      if (!org) { await A.verifyPw(b.password || '', null); noteFail(key); return json(res, 401, { error: 'invalid_credentials', message: '帳號或密碼錯誤' }); }
       if (org.disabled) return json(res, 403, { error: 'org_disabled', message: '此公司已被停用' });
       if (Orgs.orgStatus(org, now()) === 'expired') return json(res, 403, { error: 'org_expired', message: '此公司方案已到期，請聯絡平台管理員標記付款' });
       u = userByName(b.username, org.id);
@@ -585,12 +623,13 @@ async function api(req, res, p, url) {
         const padmin = userByName(b.username, null);
         if (padmin && padmin.role === 'admin') u = padmin;
       }
-      if (!u || !A.verifyPassword(b.password || '', u.passHash)) { noteFail(key); return json(res, 401, { error: 'invalid_credentials', message: '帳號或密碼錯誤' }); }
+      const pwOk = await A.verifyPw(b.password || '', u && u.passHash);
+      if (!u || !pwOk) { noteFail(key); return json(res, 401, { error: 'invalid_credentials', message: '帳號或密碼錯誤' }); }
       if (u.disabled) return json(res, 403, { error: 'disabled', message: '此帳號已停用' });
       if (u.role !== 'admin' && u.orgId !== org.id) { noteFail(key); return json(res, 401, { error: 'invalid_credentials', message: '帳號或密碼錯誤' }); }
       scopeOrgId = org.id;
     }
-    loginFails.delete(key);
+    clearFails(key);
     const token = await createSession(u, scopeOrgId);
     const bound = u.role === 'admin' ? bindUser(u, scopeOrgId) : u;
     return json(res, 200, { token, user: publicUser(bound), org: publicOrgFor(bound) });
@@ -602,9 +641,16 @@ async function api(req, res, p, url) {
   if (await extra.userApi(req, res, p, method, me, url)) return;
   if (p === '/api/me/password' && method === 'POST') {
     const b = await readBody(req); const raw = userById(me.id);
-    if (!b || !raw || !A.verifyPassword(b.oldPassword || '', raw.passHash)) return json(res, 400, { error: 'wrong_password', message: '舊密碼錯誤' });
+    const pwKey = 'pw:' + me.id;
+    if (rateLimited(pwKey)) return json(res, 429, { error: 'too_many_attempts', message: '嘗試次數過多，請 10 分鐘後再試' });
+    if (!b || !raw || !await A.verifyPw(b.oldPassword || '', raw.passHash)) { noteFail(pwKey); return json(res, 400, { error: 'wrong_password', message: '舊密碼錯誤' }); }
     if (String(b.newPassword || '').length < 8) return json(res, 400, { error: 'weak_password', message: '新密碼至少 8 個字元' });
-    raw.passHash = A.hashPassword(b.newPassword); await store.save(); return json(res, 200, { ok: true });
+    if (String(b.newPassword).length > 200) return json(res, 400, { error: 'too_long', message: '密碼太長' });
+    raw.passHash = await A.hashPw(b.newPassword);
+    // 改密碼後，其他裝置上的登入一律失效（只保留現在這個）
+    const curKey = A.sha256(bearer(req));
+    for (const [k, s] of Object.entries(D().sessions)) if (s.userId === raw.id && k !== curKey) delete D().sessions[k];
+    await store.save(); return json(res, 200, { ok: true });
   }
   if (p === '/api/billing/checkout' && method === 'POST') {
     const b = await readBody(req) || {};
@@ -660,7 +706,7 @@ async function api(req, res, p, url) {
     if (!ph) return json(res, 404, { error: 'not_found' });
     if (!canAccess(me, ph.conv)) return json(res, 403, { error: 'forbidden', message: '沒有這張照片的權限' });
     cors(res);
-    res.writeHead(200, { 'Content-Type': ph.mime, 'Content-Length': ph.buf.length, 'Cache-Control': 'private, max-age=86400' });
+    res.writeHead(200, { 'Content-Type': ph.mime, 'Content-Length': ph.buf.length, 'Cache-Control': 'private, max-age=86400', 'X-Content-Type-Options': 'nosniff' });
     return res.end(ph.buf);
   }
 
@@ -693,7 +739,10 @@ async function api(req, res, p, url) {
       if (!password) { password = A.genPassword(); generated = true; }
       if (password.length < 8) return json(res, 400, { error: 'weak_password', message: '密碼至少 8 個字元' });
       const role = (b.role === 'org_admin' || b.role === 'dispatcher') ? b.role : 'user';
-      const u = { id: 'u' + uid(6), username, displayName: cleanName(b.displayName) || username, role, orgId: scopeOrg.id, passHash: A.hashPassword(password), createdAt: now() };
+      const passHash = await A.hashPw(password);
+      if (userByName(username, scopeOrg.id)) return json(res, 409, { error: 'exists', message: '帳號已存在' });
+      if (seatCount(scopeOrg.id) >= seatLimit(scopeOrg)) return json(res, 403, { error: 'seat_limit', message: '已達此公司方案的人數上限（' + seatLimit(scopeOrg) + '）' });
+      const u = { id: 'u' + uid(6), username, displayName: cleanName(b.displayName) || username, role, orgId: scopeOrg.id, passHash, createdAt: now() };
       D().users.push(u); await store.save();
       return json(res, 201, { user: publicUser(u), password: generated ? password : undefined });
     }
@@ -701,6 +750,8 @@ async function api(req, res, p, url) {
     if (method === 'PATCH') {
       if (u.id === me.id && (b.disabled === true || (b.role && b.role !== me.role))) return json(res, 400, { error: 'self_lockout', message: '不能停用自己或移除自己的管理員權限' });
       if (u.orgId !== scopeOrg.id) return json(res, 404, { error: 'not_found' });
+      if (b.disabled === false && u.disabled && seatCount(scopeOrg.id) >= seatLimit(scopeOrg)) return json(res, 403, { error: 'seat_limit', message: '已達此公司方案的人數上限（' + seatLimit(scopeOrg) + '），無法重新啟用' });
+      if (b.role === 'admin') return json(res, 400, { error: 'bad_role', message: '不能在公司後台把帳號設為平台管理員' });
       if (b.displayName !== undefined) u.displayName = cleanName(b.displayName) || u.displayName;
       if (b.role === 'user' || b.role === 'dispatcher' || b.role === 'org_admin') u.role = b.role;
       if (b.role === 'admin') return json(res, 400, { error: 'bad_role', message: '不能在公司後台把帳號設為平台管理員' });
@@ -708,7 +759,7 @@ async function api(req, res, p, url) {
       if (b.resetPassword || b.password) {
         password = b.password ? String(b.password) : A.genPassword();
         if (password.length < 8) return json(res, 400, { error: 'weak_password', message: '密碼至少 8 個字元' });
-        u.passHash = A.hashPassword(password); revokeSessions(u.id);
+        u.passHash = await A.hashPw(password); revokeSessions(u.id);
       }
       if (b.disabled !== undefined) { u.disabled = !!b.disabled; if (u.disabled) revokeSessions(u.id); }
       await store.save();
@@ -796,7 +847,7 @@ const server = http.createServer(async (req, res) => {
       : p.slice(1);
     let f = path.normalize(path.join(PUB, rel));
     if (!f.startsWith(PUB) || !fs.existsSync(f) || fs.statSync(f).isDirectory()) f = path.join(PUB, 'index.html');
-    res.writeHead(200, { 'Content-Type': MIME[path.extname(f)] || 'application/octet-stream', 'Cache-Control': 'no-cache', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'strict-origin-when-cross-origin' });
+    res.writeHead(200, { 'Content-Type': MIME[path.extname(f)] || 'application/octet-stream', 'Cache-Control': 'no-cache', ...securityHeaders(req) });
     fs.createReadStream(f).pipe(res);
   } catch (e) { console.error(e); if (!res.headersSent) json(res, 500, { error: 'server_error' }); }
 });
@@ -806,6 +857,7 @@ const wss = new WebSocketServer({ server, path: '/ws', maxPayload: 256 * 1024 })
 wss.on('connection', (ws) => {
   ws.isAlive = true; ws.on('pong', () => (ws.isAlive = true));
   ws.talking = null;
+  ws.bucket = { t: 40, at: now() }; ws.chatBucket = { t: 10, at: now() }; ws.alertBucket = { t: 3, at: now() };
   let me = null;
   const authTimer = setTimeout(() => { if (!me) ws.close(4001, 'auth_timeout'); }, 10000);
 
@@ -816,13 +868,21 @@ wss.on('connection', (ws) => {
       const fl = floors.get(ws.talking);
       if (!fl || fl.ws !== ws) return;
       const buf = Buffer.from(data);
+      // 一包最多約 0.5 秒、長度須為偶數（16-bit）；送得比即時快超過 2 秒就丟掉，避免灌爆聽眾的網路
+      if (!buf.length || buf.length > MAX_FRAME_BYTES || buf.length % 2) return;
+      if (fl.bytes + buf.length > BYTES_PER_MS * (now() - fl.startedAt + AUDIO_BURST_MS)) return;
       if (fl.bytes + buf.length > SAMPLE_RATE * 2 * (MAX_TALK_MS / 1000 + 1)) return;
       fl.bytes += buf.length; fl.lastAudio = now(); // 只計長度，不保留音訊
       const out = Buffer.allocUnsafe(4 + buf.length); out.writeUInt32BE(fl.streamId, 0); buf.copy(out, 4);
       for (const id of recipients(ws.talking)) if (id !== me.id) { const o = online.get(id); for (const s of o.sockets) if (s.readyState === 1) s.send(out); }
       return;
     }
+    // 控制訊息限速：每條連線每秒平均 20 則（可短暫衝到 40）；文字／警報另有更嚴的限制
+    if (!takeToken(ws.bucket, 20, 40)) { ws.flood = (ws.flood || 0) + 1; if (ws.flood > 200) ws.close(4008, 'rate_limited'); return; }
     let m; try { m = JSON.parse(data.toString()); } catch { return; }
+    if (!m || typeof m !== 'object') return;
+    if ((m.t === 'chat' || m.t === 'caption') && !takeToken(ws.chatBucket, 3, 10)) return send(ws, { t: 'error', code: 'rate_limited', msg: '傳送太快了，請稍等一下' });
+    if (m.t === 'alert_start' && !takeToken(ws.alertBucket, 0.5, 3)) return;
     if (m.t === 'hello') {
       const u = userFromToken(m.token);
       if (!u) { send(ws, { t: 'auth_failed', reason: 'invalid_token' }); return ws.close(4001, 'auth'); }

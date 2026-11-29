@@ -122,7 +122,7 @@
       if (selected && selected.type === 'ch' && selected.id === c.id) li.classList.add('selected');
       const who = c.talking && c.talking !== me.id ? (nameOf(c.talking) + ' 正在講') : (c.talking === me.id ? '你正在講' : '');
       if (who) li.classList.add('talking-row');
-      li.innerHTML = `<div class="ch-head"><label><input type="checkbox" data-listen="${c.id}" ${listen.has(c.id) ? 'checked' : ''}> ${esc(c.name)}</label>
+      li.innerHTML = `<div class="ch-head"><label><input type="checkbox" data-listen="${esc(c.id)}" ${listen.has(c.id) ? 'checked' : ''}> ${esc(c.name)}</label>
         <button data-sel="${c.id}">對講</button></div>
         <div class="ch-talk">${esc(who)}</div>
         <label class="small">靜音 <input type="checkbox" data-mute="${c.id}" ${mute.get(c.id) ? 'checked' : ''}></label>
@@ -142,7 +142,7 @@
     $('queueList').innerHTML = waiting.length ? '' : '<li class="muted">目前沒有等候中的來電</li>';
     for (const q of waiting) {
       const li = document.createElement('li');
-      li.innerHTML = `<div><b>${esc(q.fromName)}</b> <span class="muted">${esc(q.channelName || '')}</span></div><button data-pick="${q.id}">接聽</button>`;
+      li.innerHTML = `<div><b>${esc(q.fromName)}</b> <span class="muted">${esc(q.channelName || '')}</span></div><button data-pick="${esc(q.id)}">接聽</button>`;
       $('queueList').appendChild(li);
     }
     $('queueList').querySelectorAll('[data-pick]').forEach(el => el.onclick = () => send({ t: 'dispatch_pickup', id: el.dataset.pick }));
@@ -155,7 +155,7 @@
     $('heldBox').classList.remove('hidden');
     $('heldWho').textContent = held.fromName;
     const others = dispatchers.filter(d => d.id !== me.id);
-    $('xferTo').innerHTML = others.map(d => `<option value="${d.id}">${esc(d.name)}</option>`).join('');
+    $('xferTo').innerHTML = others.map(d => `<option value="${esc(d.id)}">${esc(d.name)}</option>`).join('');
     $('xferBtn').disabled = !others.length;
   }
   function renderDispatchers() {
@@ -334,7 +334,7 @@
   function upsertAlert(a) { if (!a) return; const i = alerts.findIndex(x => x.id === a.id); if (i >= 0) alerts[i] = a; else alerts.unshift(a); renderAlerts(); }
   function renderAlerts() {
     const open = alerts.filter(a => a.status !== 'resolved');
-    $('alertList').innerHTML = open.length ? open.map(a => `<li><b>${esc(a.fromName)}</b> ${esc(a.channelName || '')}<br><span class="muted">${fmtTime(a.ts)}</span> <button data-res="${a.id}">解除</button></li>`).join('') : '<li class="muted">目前沒有未解除的警報</li>';
+    $('alertList').innerHTML = open.length ? open.map(a => `<li><b>${esc(a.fromName)}</b> ${esc(a.channelName || '')}<br><span class="muted">${fmtTime(a.ts)}</span> <button data-res="${esc(a.id)}">解除</button></li>`).join('') : '<li class="muted">目前沒有未解除的警報</li>';
     $('alertList').querySelectorAll('[data-res]').forEach(el => el.onclick = () => send({ t: 'alert_resolve', id: el.dataset.res }));
     $('alertBanner').classList.toggle('hidden', !open.length);
     $('alertBanner').textContent = open.length ? `🚨 ${open.length} 則未解除警報` : '';
@@ -361,7 +361,7 @@
     try {
       const r = await fetch('/api/calls?limit=200', { headers: { authorization: 'Bearer ' + token } });
       const j = await r.json().catch(() => ({}));
-      el.innerHTML = (j.calls || []).map(c => '<div class="call-item">' + (c.fromName || '') + ' · ' + fmtCall(c) + '</div>').join('') || '<p class="muted">目前沒有通話紀錄</p>';
+      el.innerHTML = (j.calls || []).map(c => '<div class="call-item">' + esc(c.fromName || '') + ' · ' + esc(fmtCall(c)) + '</div>').join('') || '<p class="muted">目前沒有通話紀錄</p>';
     } catch { el.textContent = '無法載入'; }
   }
   async function exportCalls() {

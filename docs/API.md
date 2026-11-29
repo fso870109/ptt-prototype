@@ -60,25 +60,22 @@ REST API 回應含 `Access-Control-Allow-Origin: *` 與 `Access-Control-Allow-He
 除 `/api/health`、`/api/login` 外皆需 Bearer token；缺少或無效回 `401 { "error": "unauthorized" }`。
 
 ### 2.1 `GET /api/health`
-不需登入。
+不需登入。為了不讓 Render 的健康檢查一直喚醒資料庫，也不公開使用者／公司數量，只回設定值：
 
 ```json
 {
   "ok": true,
   "storage": "postgres",
-  "online": 0,
-  "channels": 1,
-  "users": 1,
-  "activeTalks": 0,
-  "activeAlerts": 0,
+  "maxTalkMs": 60000,
+  "talkCooldownMs": 3000,
+  "talkModes": ["hold", "lock", "vox"],
   "storesAudio": false,
-  "messages": 0,
-  "photos": 0,
-  "photoBytes": 0,
+  "serverStt": false,
   "photoRetentionDays": 7,
   "photoQuotaBytes": 314572800,
-  "orgs": 1,
-  "dispatchQueue": 0
+  "reportsRetentionDays": 90,
+  "callLogRetentionDays": 90,
+  "apns": false
 }
 ```
 
@@ -767,7 +764,7 @@ offset 4: pcm s16le ...          —— 與發送端送出的位元組相同
 - 到期：`expiresAt` 為過去時間時無法登入（`org_expired`），線上連線會在下次訊息或最多約 30 秒內被踢。免費方案預設 `expiresAt: null`。
 - 停用公司：`403 org_disabled`，並立即踢下線。
 - 金流：見 §2.8.2。沒有綠界／Stripe／自動續約；「標記已付款」只是延長到期日的佔位操作。
-- 限制：照片 300MB 配額目前全站共用，尚未依公司分開計算。`GET /api/health` 的人數／頻道數為全站合計。
+- 限制：照片 300MB 配額目前全站共用，尚未依公司分開計算。`GET /api/health` 不再回報人數／頻道數。
 
 ---
 
@@ -880,3 +877,17 @@ offset 4: pcm s16le ...          —— 與發送端送出的位元組相同
 - `GET /api/invites/:code`、`GET /api/invites/:code/qr`
 - `POST /api/invites/:code/accept`（需登入，加入頻道）
 - `POST /api/invites/:code/register` `{ username, password, displayName }`（`kind` 必須是 `register`，仍受人數上限）
+
+
+## 安全與限速（2026-11 全面檢查後）
+- 登入：同一 IP＋帳號錯 10 次鎖 10 分鐘；同一帳號（不分 IP）錯 30 次鎖 15 分鐘；同一 IP 錯 100 次鎖 15 分鐘，回 `429 too_many_attempts`。帳號不存在時回應時間與密碼錯誤相同。
+- 改密碼（`/api/me/password`）與自行刪除帳號（`/api/me/delete`）：舊密碼錯 10 次鎖 10 分鐘。改密碼成功後，**其他裝置**的登入全部失效，目前這個 token 保留。
+- 邀請註冊：同一 IP 每小時最多 20 個帳號。
+- 密碼雜湊改在背景執行緒計算（`crypto.scrypt`），登入時不會讓其他人的語音停頓。
+- WebSocket：每條連線控制訊息平均每秒 20 則（可短暫 40）；`chat`／`caption` 每秒 3 則（可短暫 10），超過回 `{ t:"error", code:"rate_limited" }`；`alert_start` 每 2 秒 1 次。持續狂送會被斷線（4008）。
+- 語音封包：長度須為偶數、單包最多 16000 bytes（約 0.5 秒）；比即時多送超過 3 秒的部分直接丟棄。
+- 警報位置：`lat`／`lng` 不是合法數字或超出範圍時視為「位置不明」。
+- 網頁回應附 CSP（只允許本站程式碼、OpenStreetMap 圖磚）、`X-Frame-Options: DENY`、`Permissions-Policy`、HTTPS 下的 HSTS。
+- 通話紀錄 CSV 匯出會在以 `= + - @` 開頭的欄位前加 `'`，避免 Excel 公式注入。
+- 公司管理員重新啟用帳號時也檢查人數上限（`403 seat_limit`）。
+- 邀請連結網址只會是 `http(s)://`；可設環境變數 `PUBLIC_URL` 固定網址。

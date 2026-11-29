@@ -671,6 +671,89 @@ function walk(d) { let out = []; if (!fs.existsSync(d)) return out; for (const f
     const hApns = await http('GET', '/api/health');
     ok('未設定 APNs 金鑰時功能安靜停用', hApns.body.apns === false);
 
+    // ===== 全面檢查後新增：安全與濫用防護 =====
+    {
+      // 用自己的帳號與頻道，避免受前面測試（重設密碼、刪帳號）影響
+      const q1 = await mk('q1', '測試甲', 'Q1-pass-123'), q2 = await mk('q2', '測試乙', 'Q2-pass-123'), q3 = await mk('q3', '測試丙', 'Q3-pass-123');
+      const qch = await http('POST', '/api/admin/channels', { name: `安全頻道-${sfx}`, open: false }, adminTok);
+      const QCH = qch.body.channel.id; created.channels.push(QCH);
+      for (const u of [q1, q2]) await http('PUT', `/api/admin/channels/${QCH}/members/${u.id}`, { role: 'member' }, adminTok);
+      const qtok1 = await login(q1.username, q1.password);
+      const page = await fetch(BASE + '/');
+      const csp = page.headers.get('content-security-policy') || '';
+      ok('網頁有安全標頭（CSP、禁止被嵌入、nosniff）', csp.includes("script-src 'self'") && csp.includes("frame-ancestors 'none'") && page.headers.get('x-frame-options') === 'DENY' && page.headers.get('x-content-type-options') === 'nosniff', csp.slice(0, 80));
+      const joinHtml = await (await fetch(BASE + '/join')).text(), delHtml = await (await fetch(BASE + '/delete-account')).text();
+      ok('邀請頁與刪除帳號頁沒有內嵌程式碼（配合 CSP）', !/<script>/.test(joinHtml) && !/<script>/.test(delHtml) && /join\.js/.test(joinHtml) && /delete-account\.js/.test(delHtml));
+      const hh = await http('GET', '/api/health');
+      ok('健康檢查不公開使用者／公司數量', hh.body.users === undefined && hh.body.orgs === undefined && hh.body.online === undefined);
+
+      // 登入：同一帳號換不同 IP 也會被鎖
+      const ghost = `t_ghost_${sfx}`; let lastSt = 0;
+      for (let i = 0; i < 31; i++) {
+        const r = await fetch(BASE + '/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': `10.9.${i}.${i + 1}` }, body: JSON.stringify({ username: ghost, password: 'wrong-' + i, org: 'DEMO' }) });
+        lastSt = r.status;
+      }
+      ok('同一帳號連續錯 30 次後被鎖（換 IP 也一樣）', lastSt === 429, 'last=' + lastSt);
+
+      // 改密碼：錯太多次會被擋；改成功後其他裝置的登入失效
+      let pwSt = 0;
+      for (let i = 0; i < 11; i++) pwSt = (await http('POST', '/api/me/password', { oldPassword: 'nope-' + i, newPassword: 'whatever-123' }, qtok1)).status;
+      ok('改密碼時舊密碼錯 10 次後被擋（429）', pwSt === 429, 'last=' + pwSt);
+      const tokA = await login(q2.username, q2.password), tokB = await login(q2.username, q2.password);
+      const chg = await http('POST', '/api/me/password', { oldPassword: q2.password, newPassword: 'M2-new-pass-456' }, tokA);
+      const meA2 = await http('GET', '/api/me', null, tokA), meB2 = await http('GET', '/api/me', null, tokB);
+      ok('改密碼後，其他裝置的登入失效、目前這台保留', chg.status === 200 && meA2.status === 200 && meB2.status === 401, `chg=${chg.status} A=${meA2.status} B=${meB2.status}`);
+      q2.password = 'M2-new-pass-456';
+
+      // 重新啟用帳號也要檢查人數上限
+      const orgs0 = await http('GET', '/api/platform/orgs', null, adminTok);
+      const demo0 = orgs0.body.orgs.find(o => o.code === 'DEMO');
+      await http('PATCH', '/api/admin/users/' + q3.id, { disabled: true }, adminTok);
+      const orgs1 = await http('GET', '/api/platform/orgs', null, adminTok);
+      const used = orgs1.body.orgs.find(o => o.code === 'DEMO').seatsUsed;
+      await http('PATCH', '/api/platform/orgs/' + demo0.id, { seatLimit: used }, adminTok);
+      const reEn = await http('PATCH', '/api/admin/users/' + q3.id, { disabled: false }, adminTok);
+      await http('PATCH', '/api/platform/orgs/' + demo0.id, { seatLimit: demo0.seatLimit }, adminTok);
+      const reEn2 = await http('PATCH', '/api/admin/users/' + q3.id, { disabled: false }, adminTok);
+      ok('人數已滿時不能重新啟用停用的帳號', reEn.status === 403 && reEn.body.error === 'seat_limit' && reEn2.status === 200, `${reEn.status}/${reEn2.status}`);
+
+      // 邀請連結不會被偽造的標頭變成 javascript: 連結
+      const invS = await http('POST', '/api/admin/invites', { channelId: QCH, kind: 'join' }, adminTok);
+      const invCode = invS.body && invS.body.invite && invS.body.invite.code;
+      const invR = await fetch(BASE + '/api/invites/' + invCode, { headers: { 'X-Forwarded-Proto': 'javascript', 'X-Forwarded-Host': 'x%0aalert(1)' } });
+      const invJ = await invR.json().catch(() => ({}));
+      ok('邀請連結只會是 http/https 網址', invR.status === 200 && /^https?:\/\/[A-Za-z0-9.:-]+\/join\?code=/.test(invJ.invite.url), invJ.invite && invJ.invite.url);
+      if (invS.body && invS.body.invite) await http('DELETE', '/api/admin/invites/' + invS.body.invite.id, null, adminTok);
+
+      // WebSocket：文字洗版限速、語音封包檢查、警報位置檢查
+      const F1 = await client(qtok1, 'flood1'), F2 = await client(await login(q2.username, q2.password), 'flood2');
+      F1.send({ t: 'join', channel: QCH }); F2.send({ t: 'join', channel: QCH });
+      await F1.wait(m => m.t === 'joined' && m.channel === QCH); await F2.wait(m => m.t === 'joined' && m.channel === QCH);
+      for (let i = 0; i < 25; i++) F1.send({ t: 'chat', conv: QCH, text: '洗版測試 ' + i });
+      await sleep(800);
+      const chatsGot = F2.msgs.filter(m => m.t === 'chat' && (m.message.text || '').startsWith('洗版測試')).length;
+      ok('連續狂送文字會被限速', F1.has(m => m.t === 'error' && m.code === 'rate_limited') && chatsGot <= 12, 'got=' + chatsGot);
+      await sleep(3500);
+      const gF = await talk(F1, QCH);
+      await F2.wait(m => m.t === 'talk_start' && m.from === q1.id);
+      F2.bin = [];
+      F1.ws.send(Buffer.alloc(20000)); F1.ws.send(Buffer.alloc(3201));
+      await sleep(300);
+      const badDropped = F2.bin.length === 0;
+      for (let i = 0; i < 60; i++) F1.ws.send(tone(100)); // 一口氣送 6 秒
+      await sleep(800);
+      const relayedMs = F2.bin.reduce((n, b) => n + (b.length - 4), 0) / 32;
+      F1.send({ t: 'ptt_stop' });
+      ok('過大或格式錯的語音封包會被丟掉', gF.t === 'floor_granted' && badDropped);
+      ok('送得比即時快太多的語音會被截掉（防灌爆聽眾流量）', relayedMs >= 2500 && relayedMs <= 4500, Math.round(relayedMs) + ' ms');
+      F1.send({ t: 'alert_start', lat: 999, lng: 'abc', acc: { x: 1 } });
+      const al = await F2.wait(m => m.t === 'alert' && m.alert.userId === q1.id);
+      ok('警報的位置格式不對時當作「位置不明」', al.alert.lat === null && al.alert.lng === null && al.alert.acc === null, JSON.stringify([al.alert.lat, al.alert.lng, al.alert.acc]));
+      F1.send({ t: 'alert_resolve', id: al.alert.id });
+      await F2.wait(m => m.t === 'alert_end' && m.id === al.alert.id);
+      F1.ws.close(); F2.ws.close();
+    }
+
     // ===== 不保存錄音 =====
     const hist = await http('GET', '/api/history?conv=lobby', null, adminTok), wav = await fetch(BASE + '/audio/0123456789abcdef.wav');
     const h2 = await http('GET', '/api/health');

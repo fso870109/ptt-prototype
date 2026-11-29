@@ -10,6 +10,7 @@ const store = {
   get shareLoc() { return localStorage.getItem('ptt_share_loc') === '1'; }, set shareLoc(v) { localStorage.setItem('ptt_share_loc', v ? '1' : '0'); },
   get org() { return localStorage.getItem('ptt_org') || ''; }, set org(v) { v ? localStorage.setItem('ptt_org', v) : localStorage.removeItem('ptt_org'); },
   // 講話方式：hold＝按住講話、lock＝鎖定講話（點一下開始、再點一下停止）、vox＝聲控
+  get cueTones() { return localStorage.getItem('ptt_cue_tones') !== '0'; }, set cueTones(v) { localStorage.setItem('ptt_cue_tones', v ? '1' : '0'); },
   get talkMode() { const v = localStorage.getItem('ptt_talk_mode'); return ['hold', 'lock', 'vox'].includes(v) ? v : 'hold'; }, set talkMode(v) { localStorage.setItem('ptt_talk_mode', v); },
   get voxSens() { const v = parseInt(localStorage.getItem('ptt_vox_sens'), 10); return isNaN(v) ? 50 : Math.max(0, Math.min(100, v)); }, set voxSens(v) { localStorage.setItem('ptt_vox_sens', String(v)); },
 };
@@ -143,6 +144,21 @@ function audioCtx() {
     actx = new AC();
   }
   return actx;
+}
+// 對講機提示音：拿到發言權「嗶嗶」（可以開始講）、對方講完「嘟」（換你講）。眼睛不用看螢幕也知道狀態。
+function cue(kind, delay = 0) {
+  if (!store.cueTones) return;
+  try {
+    const c = audioCtx(); if (c.state !== 'running') c.resume().catch(() => {});
+    const seq = kind === 'permit' ? [[1200, 0, 0.06], [1600, 0.08, 0.06]] : kind === 'busy' ? [[400, 0, 0.12], [400, 0.18, 0.12]] : [[700, 0, 0.09]];
+    const t0 = c.currentTime + 0.01 + Math.max(0, Math.min(1, delay));
+    for (const [f, at, d] of seq) {
+      const o = c.createOscillator(), g = c.createGain();
+      o.type = 'sine'; o.frequency.value = f;
+      g.gain.setValueAtTime(0.0001, t0 + at); g.gain.exponentialRampToValueAtTime(0.18, t0 + at + 0.01); g.gain.exponentialRampToValueAtTime(0.0001, t0 + at + d);
+      o.connect(g); g.connect(c.destination); o.start(t0 + at); o.stop(t0 + at + d + 0.02);
+    }
+  } catch {}
 }
 function unlockAudio() {
   const c = audioCtx();
@@ -690,6 +706,7 @@ function handle(m) {
       btn.classList.remove('pressing'); btn.classList.add('talking'); btn.classList.toggle('vox-talking', S.talkKind === 'vox'); $('#pttText').textContent = talkLabel();
       for (const p of S.pending) S.ws.send(p.buffer); S.pending = [];
       if (navigator.vibrate) navigator.vibrate(40);
+      if (S.talkKind !== 'vox') cue('permit');
       try { startCaptions(m.conv); } catch (err) { console.warn("captions", err); }
       break;
     case 'floor_denied': {
@@ -703,7 +720,7 @@ function handle(m) {
         break;
       }
       if (m.reason === 'cooldown') { updateTalkStatus(); toast(`剛達到發話上限，請等 ${Math.ceil((m.retryMs || 3000) / 1000)} 秒再講，讓其他人有機會說話`); break; }
-      if (m.reason === 'busy') { if (was) flashBusy(m.byName); }
+      if (m.reason === 'busy') { if (was) { flashBusy(m.byName); cue('busy'); } }
       else { updateTalkStatus(); toast(m.reason === 'offline' ? `${m.byName || '對方'} 目前不在線（不保存錄音，無法留言）` : m.reason === 'listen_only' ? '你在這個頻道是「只聽」角色，不能發話' : m.reason === 'no_access' ? '你沒有在這裡發話的權限' : '無法發話：' + m.reason); }
       break;
     }
@@ -727,7 +744,10 @@ function handle(m) {
       break;
     case 'talk_end': {
       const a = S.activeTalks.get(m.conv); if (a && a.streamId === m.streamId) S.activeTalks.delete(m.conv);
+      const endSt = S.liveStreams.get(m.streamId);
       S.liveStreams.delete(m.streamId);
+      // 等對方最後一段聲音播完再「嘟」
+      if (m.from !== S.myId && m.lastTalk && m.conv === currentConv()) cue('end', endSt && actx ? endSt.nextTime - actx.currentTime : 0);
       if (m.reason === 'preempted' && m.from !== S.myId) S.log.push({ conv: m.conv, note: `${nameById(m.from)} 被 ${m.byName} 中斷`, ts: Date.now() });
       if (m.lastTalk) {
         S.lastTalk[m.conv] = m.lastTalk;
@@ -1003,13 +1023,16 @@ $('#loginForm').addEventListener('submit', async (e) => {
   if (!org || !username || !password) { $('#loginErr').textContent = '請輸入公司代碼、帳號與密碼'; return; }
   store.org = org;
   $('#enter').disabled = true; $('#loginErr').textContent = '';
+  // 免費主機閒置 15 分鐘會休眠，第一次要等它醒來：超過 3 秒就告訴使用者在等什麼
+  const slow = setTimeout(() => { $('#loginErr').textContent = '伺服器正在喚醒中（免費主機閒置後會休眠），第一次約需 30–60 秒，請稍候，不用重按…'; }, 3000);
   try {
     const r = await fetch('/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username, password, org }) });
     const j = await r.json().catch(() => ({}));
+    clearTimeout(slow); $('#loginErr').textContent = '';
     if (!r.ok) { $('#loginErr').textContent = j.message || '登入失敗'; return; }
     store.token = j.token; $('#password').value = ''; S.retry = 0; showMain();
   } catch { $('#loginErr').textContent = '無法連線到伺服器（若剛喚醒請稍候再試）'; }
-  finally { $('#enter').disabled = false; }
+  finally { clearTimeout(slow); $('#enter').disabled = false; }
 });
 if (store.org && $('#org')) $('#org').value = store.org;
 updateSttHint();
@@ -1127,6 +1150,8 @@ async function loadMyInvites() {
     }).join('') || '<p class="muted small">尚無邀請</p>';
   } catch { el.innerHTML = ''; }
 }
+if ($('#bigText') && window.PttBig) { $('#bigText').checked = PttBig.get(); $('#bigText').addEventListener('change', () => PttBig.set($('#bigText').checked)); }
+if ($('#cueTones')) { $('#cueTones').checked = store.cueTones; $('#cueTones').addEventListener('change', () => { store.cueTones = $('#cueTones').checked; if (store.cueTones) cue('permit'); }); }
 if ($('#themeSelect')) {
   $('#themeSelect').value = (window.PttTheme && PttTheme.get()) || 'system';
   $('#themeSelect').addEventListener('change', () => PttTheme.set($('#themeSelect').value));

@@ -25,7 +25,7 @@ try:
     pages, bins, reqs = {}, {}, []
     geo = {'小明': {'latitude': 25.0330, 'longitude': 121.5654}, '小華': {'latitude': 25.0478, 'longitude': 121.5170}}
     for name in ['小明', '小華']:
-        ctx = b.new_context(permissions=['microphone', 'geolocation'], geolocation=geo[name], viewport={'width': 390, 'height': 844}, is_mobile=True, has_touch=True)
+        ctx = b.new_context(bypass_csp=True, permissions=['microphone', 'geolocation'], geolocation=geo[name], viewport={'width': 390, 'height': 844}, is_mobile=True, has_touch=True)
         pg = ctx.new_page(); bins[name] = {'in': 0, 'out': 0}
         def onws(ws, name=name):
             ws.on('framereceived', lambda f: bins[name].__setitem__('in', bins[name]['in'] + (0 if isinstance(f, str) else 1)))
@@ -102,7 +102,7 @@ try:
     siren = B.evaluate("!!siren")
     ok('B 播放警示音', siren)
     # 管理員從後台解除
-    actx = b.new_context(viewport={'width': 1100, 'height': 900}); ap = actx.new_page(); ap.on('dialog', lambda d: d.accept())
+    actx = b.new_context(bypass_csp=True, viewport={'width': 1100, 'height': 900}); ap = actx.new_page(); ap.on('dialog', lambda d: d.accept())
     ap.goto(BASE + '/admin'); ap.fill('#org', 'DEMO'); ap.fill('#username', AU); ap.fill('#password', AP); ap.click('#loginForm button')
     ap.wait_for_selector('#panels:not(.hidden)', timeout=10000)
     ap.wait_for_selector('#alertList button[data-resolve]', timeout=10000)
@@ -121,7 +121,7 @@ try:
     for u in ul['users']:
         if u['username'] == f't_ui_{sfx}': users['ui'] = {'id': u['id']}
     # 調度台
-    dctx = b.new_context(permissions=['microphone'], viewport={'width': 1440, 'height': 900})
+    dctx = b.new_context(bypass_csp=True, permissions=['microphone'], viewport={'width': 1440, 'height': 900})
     dp = dctx.new_page(); dp.on('dialog', lambda d: d.accept())
     dp.goto(BASE + '/dispatch')
     dp.fill('#org', 'DEMO'); dp.fill('#username', users['調度']['username']); dp.fill('#password', users['調度']['password']); dp.click('#loginForm button')
