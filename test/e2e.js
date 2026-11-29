@@ -10,10 +10,14 @@ const ADMIN_U = process.env.ADMIN_USERNAME, ADMIN_P = process.env.ADMIN_PASSWORD
 if (!ADMIN_U || !ADMIN_P) { console.error('請設定 ADMIN_USERNAME / ADMIN_PASSWORD'); process.exit(2); }
 const results = []; const ok = (name, cond, extra = '') => { results.push([cond ? 'PASS' : 'FAIL', name]); console.log(cond ? 'PASS' : 'FAIL', name, extra); };
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
-// 每次測試用一個隨機的來源位址，避免連跑幾次時被「同一 IP」的次數限制擋住（限制本身另有測試）
+// 每次測試用一個隨機的來源位址，避免連跑幾次時被「同一 IP」的次數限制擋住（限制本身另有測試）。
+// 伺服器不再相信 X-Forwarded-For，所以要用測試密語（伺服器的 TEST_IP_SECRET，這裡從 GEELO_TEST_SECRET 讀；不會印出）。
+const TEST_SECRET = process.env.GEELO_TEST_SECRET || '';
+if (!TEST_SECRET) console.log('（提醒：沒設定 GEELO_TEST_SECRET，所有請求都會用這台電腦的真實位址，連跑幾次可能被次數限制擋住）');
+const ipHdr = (ip) => TEST_SECRET ? { 'X-Geelo-Test-Ip': ip, 'X-Geelo-Test-Secret': TEST_SECRET } : {};
 const RUN_IP = `10.${90 + Math.floor(Math.random() * 100)}.${Math.floor(Math.random() * 250)}.${1 + Math.floor(Math.random() * 250)}`;
 async function http(method, p, body, token) {
-  const r = await fetch(BASE + p, { method, headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': RUN_IP, ...(token ? { Authorization: 'Bearer ' + token } : {}) }, body: body ? JSON.stringify(body) : undefined });
+  const r = await fetch(BASE + p, { method, headers: { 'Content-Type': 'application/json', ...ipHdr(RUN_IP), ...(token ? { Authorization: 'Bearer ' + token } : {}) }, body: body ? JSON.stringify(body) : undefined });
   let j = null; try { j = await r.json(); } catch {}
   return { status: r.status, body: j };
 }
@@ -56,6 +60,15 @@ function walk(d) { let out = []; if (!fs.existsSync(d)) return out; for (const f
     ok('未登入呼叫 API 回 401', (await http('GET', '/api/admin/users')).status === 401 && (await http('GET', '/api/locations')).status === 401 && (await http('GET', '/api/me')).status === 401);
     ok('錯誤密碼登入失敗', (await http('POST', '/api/login', { username: ADMIN_U, password: ADMIN_P + 'x', org: 'DEMO' })).status === 401);
     adminTok = await login(ADMIN_U, ADMIN_P);
+    {
+      // 亂填 X-Forwarded-For 不能改變伺服器看到的來源位址（不帶測試密語）
+      const ptok = await login(ADMIN_U, ADMIN_P, 'PLATFORM');
+      const chk = (h) => fetch(BASE + '/api/platform/ip-check', { headers: { Authorization: 'Bearer ' + ptok, ...h } }).then(r => r.json());
+      const a = await chk({}), b = await chk({ 'X-Forwarded-For': '1.2.3.4' }), c = await chk({ 'X-Forwarded-For': '9.9.9.9, 8.8.4.4' });
+      const d = TEST_SECRET ? await chk({ 'X-Geelo-Test-Ip': '10.66.6.6', 'X-Geelo-Test-Secret': 'wrong-secret-value' }) : a;
+      ok('亂填 X-Forwarded-For 或錯的測試密語，伺服器看到的位址不變', a.ip && a.ip === b.ip && a.ip === c.ip && a.ip === d.ip && !['1.2.3.4', '9.9.9.9', '8.8.4.4', '10.66.6.6'].includes(a.ip), 'hops=' + a.trustedHops);
+      if (TEST_SECRET) ok('帶對測試密語才可以指定位址（只給自動測試用）', (await chk(ipHdr('10.66.6.6'))).ip === '10.66.6.6');
+    }
     ok('管理員登入成功', !!adminTok);
     const meA = await http('GET', '/api/me', null, adminTok);
     ok('管理員身分為 admin', meA.body?.user?.role === 'admin');
@@ -692,7 +705,7 @@ function walk(d) { let out = []; if (!fs.existsSync(d)) return out; for (const f
       // 登入：同一帳號換不同 IP 也會被鎖
       const ghost = `t_ghost_${sfx}`; let lastSt = 0;
       for (let i = 0; i < 31; i++) {
-        const r = await fetch(BASE + '/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': `10.9.${i}.${i + 1}` }, body: JSON.stringify({ username: ghost, password: 'wrong-' + i, org: 'DEMO' }) });
+        const r = await fetch(BASE + '/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json', ...ipHdr(`10.9.${i}.${i + 1}`) }, body: JSON.stringify({ username: ghost, password: 'wrong-' + i, org: 'DEMO' }) });
         lastSt = r.status;
       }
       ok('同一帳號連續錯 30 次後被鎖（換 IP 也一樣）', lastSt === 429, 'last=' + lastSt);
@@ -761,7 +774,7 @@ function walk(d) { let out = []; if (!fs.existsSync(d)) return out; for (const f
     // ===== 刷臉／指紋登入（Android 裝置金鑰） =====
     {
       const d1 = await mk('d1', '指紋甲', 'D1-pass-123');
-      const dl = (tok, ip) => fetch(BASE + '/api/login/device', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': ip || RUN_IP }, body: JSON.stringify({ deviceToken: tok }) }).then(async r => ({ status: r.status, body: await r.json().catch(() => null) }));
+      const dl = (tok, ip) => fetch(BASE + '/api/login/device', { method: 'POST', headers: { 'Content-Type': 'application/json', ...ipHdr(ip || RUN_IP) }, body: JSON.stringify({ deviceToken: tok }) }).then(async r => ({ status: r.status, body: await r.json().catch(() => null) }));
       const newKey = async (tok, name = '測試手機') => (await http('POST', '/api/me/device-keys', { name }, tok)).body;
       let t1 = await login(d1.username, d1.password);
       const k1 = await newKey(t1);

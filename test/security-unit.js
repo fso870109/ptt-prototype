@@ -75,5 +75,24 @@ const ok = (name, cond, extra = '') => { cond ? pass++ : fail++; console.log(con
     e3.destroy(); e4.destroy(); d4.destroy();
     e.destroy(); d.destroy();
   }
+  {
+    // 來源位址：用戶端亂填的 X-Forwarded-For 不能改變伺服器看到的位址
+    const CI = require('../lib/client-ip');
+    const R = (xff, sock = '::1', extra = {}) => ({ headers: { ...(xff !== null ? { 'x-forwarded-for': xff } : {}), ...extra }, socket: { remoteAddress: sock } });
+    const render = CI.makeClientIp({ env: { RENDER: 'true' } });
+    const real = '203.0.113.7', cf = '172.71.1.2', lb = '10.24.3.4';
+    ok('Render：沒亂填時取到真實位址', render(R(`${real}, ${cf}, ${lb}`)) === real);
+    ok('Render：亂填 X-Forwarded-For 也一樣是真實位址', render(R(`1.2.3.4,${real}, ${cf}, ${lb}`)) === real && render(R(`9.9.9.9, 8.8.8.8, ${real}, ${cf}, ${lb}`)) === real);
+    ok('Render：標頭層數不夠（沒經過代理）時不信任標頭', render(R('1.2.3.4', '198.51.100.9')) === '198.51.100.9');
+    const local = CI.makeClientIp({ env: {} });
+    ok('本機（沒有代理）：完全忽略 X-Forwarded-For', local(R('1.2.3.4', '::ffff:127.0.0.1')) === '127.0.0.1' && CI.trustedHops({}) === 0 && CI.trustedHops({ RENDER: 'true' }) === 2 && CI.trustedHops({ RENDER: 'true', TRUSTED_PROXY_HOPS: '1' }) === 1);
+    const sec = 'x'.repeat(40);
+    const withSecret = CI.makeClientIp({ env: { RENDER: 'true', TEST_IP_SECRET: sec } });
+    const base = `${real}, ${cf}, ${lb}`;
+    ok('測試密語正確才可以指定位址', withSecret(R(base, '::1', { 'x-geelo-test-ip': '10.9.1.2', 'x-geelo-test-secret': sec })) === '10.9.1.2');
+    ok('測試密語錯誤或沒帶時不能指定位址', withSecret(R(base, '::1', { 'x-geelo-test-ip': '10.9.1.2', 'x-geelo-test-secret': 'wrong' })) === real && withSecret(R(base, '::1', { 'x-geelo-test-ip': '10.9.1.2' })) === real);
+    ok('沒設定測試密語（或太短）時完全關閉', render(R(base, '::1', { 'x-geelo-test-ip': '10.9.1.2', 'x-geelo-test-secret': '' })) === real && CI.makeClientIp({ env: { RENDER: 'true', TEST_IP_SECRET: 'short' } })(R(base, '::1', { 'x-geelo-test-ip': '10.9.1.2', 'x-geelo-test-secret': 'short' })) === real);
+    ok('指定的測試位址格式不對時不採用', withSecret(R(base, '::1', { 'x-geelo-test-ip': '<script>', 'x-geelo-test-secret': sec })) === real);
+  }
   console.log(`\n${pass}/${pass + fail} 通過`); process.exit(fail ? 1 : 0);
 })();

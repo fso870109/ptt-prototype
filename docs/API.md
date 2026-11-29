@@ -928,3 +928,11 @@ offset 4: pcm s16le ...          —— 與發送端送出的位元組相同
 自動作廢：改密碼（`/api/me/password`）、管理員重設密碼、停用／刪除帳號、公司被停用、90 天沒使用。
 Android 端：Keystore 的 AES-256-GCM 金鑰設定 `setUserAuthenticationRequired(true)`、`setInvalidatedByBiometricEnrollment(true)`、Android 11+ 只允許 `AUTH_BIOMETRIC_STRONG`；裝置金鑰用它加密後存在 App 私有設定，不存密碼。
 
+
+## 7. 來源位址（次數限制用）
+
+- 伺服器**不相信** `X-Forwarded-For` 最左邊的值（用戶端可以亂填）。
+- 從右邊往回數，跳過信任的代理層數，取剩下最右邊那一個：Render（自動有 `RENDER` 環境變數）預設 2 層（Cloudflare 節點＋Render 負載平衡）；本機 0 層，直接用連線位址。可用 `TRUSTED_PROXY_HOPS` 覆寫。
+- 2026-11-30 在 Render 實測：`X-Forwarded-For: <亂填的…>, <真實用戶端>, <Cloudflare>, <10.x Render>`。
+- 平台管理員可用 `GET /api/platform/ip-check` 看伺服器認定的位址。
+- 自動測試：伺服器設定 `TEST_IP_SECRET`（至少 32 字）時，帶對 `X-Geelo-Test-Secret` 的請求可以用 `X-Geelo-Test-Ip` 指定位址；沒設定就完全關閉。測試程式從 `GEELO_TEST_SECRET` 讀，不會印出。
