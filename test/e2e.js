@@ -10,8 +10,10 @@ const ADMIN_U = process.env.ADMIN_USERNAME, ADMIN_P = process.env.ADMIN_PASSWORD
 if (!ADMIN_U || !ADMIN_P) { console.error('請設定 ADMIN_USERNAME / ADMIN_PASSWORD'); process.exit(2); }
 const results = []; const ok = (name, cond, extra = '') => { results.push([cond ? 'PASS' : 'FAIL', name]); console.log(cond ? 'PASS' : 'FAIL', name, extra); };
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+// 每次測試用一個隨機的來源位址，避免連跑幾次時被「同一 IP」的次數限制擋住（限制本身另有測試）
+const RUN_IP = `10.${90 + Math.floor(Math.random() * 100)}.${Math.floor(Math.random() * 250)}.${1 + Math.floor(Math.random() * 250)}`;
 async function http(method, p, body, token) {
-  const r = await fetch(BASE + p, { method, headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}) }, body: body ? JSON.stringify(body) : undefined });
+  const r = await fetch(BASE + p, { method, headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': RUN_IP, ...(token ? { Authorization: 'Bearer ' + token } : {}) }, body: body ? JSON.stringify(body) : undefined });
   let j = null; try { j = await r.json(); } catch {}
   return { status: r.status, body: j };
 }
@@ -742,8 +744,10 @@ function walk(d) { let out = []; if (!fs.existsSync(d)) return out; for (const f
       const badDropped = F2.bin.length === 0;
       for (let i = 0; i < 60; i++) F1.ws.send(tone(100)); // 一口氣送 6 秒
       await sleep(800);
-      const relayedMs = F2.bin.reduce((n, b) => n + (b.length - 4), 0) / 32;
       F1.send({ t: 'ptt_stop' });
+      await F2.wait(m => m.t === 'talk_end' && m.from === q1.id).catch(() => null); // 等網路上還在路上的封包都到（雲端測試較慢）
+      await sleep(200);
+      const relayedMs = F2.bin.reduce((n, b) => n + (b.length - 4), 0) / 32;
       ok('過大或格式錯的語音封包會被丟掉', gF.t === 'floor_granted' && badDropped);
       ok('送得比即時快太多的語音會被截掉（防灌爆聽眾流量）', relayedMs >= 2500 && relayedMs <= 4500, Math.round(relayedMs) + ' ms');
       F1.send({ t: 'alert_start', lat: 999, lng: 'abc', acc: { x: 1 } });
@@ -757,7 +761,7 @@ function walk(d) { let out = []; if (!fs.existsSync(d)) return out; for (const f
     // ===== 刷臉／指紋登入（Android 裝置金鑰） =====
     {
       const d1 = await mk('d1', '指紋甲', 'D1-pass-123');
-      const dl = (tok, ip) => fetch(BASE + '/api/login/device', { method: 'POST', headers: { 'Content-Type': 'application/json', ...(ip ? { 'X-Forwarded-For': ip } : {}) }, body: JSON.stringify({ deviceToken: tok }) }).then(async r => ({ status: r.status, body: await r.json().catch(() => null) }));
+      const dl = (tok, ip) => fetch(BASE + '/api/login/device', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': ip || RUN_IP }, body: JSON.stringify({ deviceToken: tok }) }).then(async r => ({ status: r.status, body: await r.json().catch(() => null) }));
       const newKey = async (tok, name = '測試手機') => (await http('POST', '/api/me/device-keys', { name }, tok)).body;
       let t1 = await login(d1.username, d1.password);
       const k1 = await newKey(t1);
@@ -784,19 +788,22 @@ function walk(d) { let out = []; if (!fs.existsSync(d)) return out; for (const f
       d1.password = 'D1-new-pass-456';
       ok('改密碼後所有裝置金鑰作廢', chg.status === 200 && chg.body.deviceKeysRevoked === true && (await dl(k4.deviceToken)).status === 401);
       const k5 = await newKey(t1);
-      await http('PATCH', '/api/admin/users/' + d1.id, { disabled: true }, adminTok);
+      const pDis = await http('PATCH', '/api/admin/users/' + d1.id, { disabled: true }, adminTok);
       const rDis = await dl(k5.deviceToken);
-      await http('PATCH', '/api/admin/users/' + d1.id, { disabled: false }, adminTok);
-      ok('帳號被停用時裝置金鑰作廢（重新啟用也不會復活）', rDis.status === 401 && (await dl(k5.deviceToken)).status === 401);
+      const pEn = await http('PATCH', '/api/admin/users/' + d1.id, { disabled: false }, adminTok);
+      const rRe = await dl(k5.deviceToken);
+      ok('帳號被停用時裝置金鑰作廢（重新啟用也不會復活）', rDis.status === 401 && rRe.status === 401, JSON.stringify([!!(k5 && k5.deviceToken), pDis.status, rDis.status, pEn.status, rRe.status]));
       t1 = await login(d1.username, d1.password);
       const k6 = await newKey(t1);
       await http('PATCH', '/api/admin/users/' + d1.id, { password: 'D1-admin-reset-789' }, adminTok);
       d1.password = 'D1-admin-reset-789';
-      ok('管理員重設密碼時裝置金鑰作廢', (await dl(k6.deviceToken)).status === 401);
+      const r6 = await dl(k6.deviceToken);
+      ok('管理員重設密碼時裝置金鑰作廢', r6.status === 401, JSON.stringify([!!(k6 && k6.deviceToken), r6.status]));
       t1 = await login(d1.username, d1.password);
       const many = []; for (let i = 0; i < 6; i++) many.push(await newKey(t1, '手機' + i));
       const lst2 = await http('GET', '/api/me/device-keys', null, t1);
-      ok('每人最多 5 支手機，第 6 支會擠掉最舊的', lst2.body.deviceKeys.length === 5 && (await dl(many[0].deviceToken)).status === 401 && (await dl(many[5].deviceToken)).status === 200);
+      const m0 = await dl(many[0] && many[0].deviceToken), m5 = await dl(many[5] && many[5].deviceToken);
+      ok('每人最多 5 支手機，第 6 支會擠掉最舊的', lst2.body.deviceKeys && lst2.body.deviceKeys.length === 5 && m0.status === 401 && m5.status === 200, JSON.stringify([lst2.status, lst2.body.deviceKeys && lst2.body.deviceKeys.length, m0.status, m5.status, many.filter(Boolean).length]));
       let last = 0; const ip = `10.78.${Math.floor(Math.random() * 200)}.9`;
       for (let i = 0; i < 21; i++) last = (await dl('y'.repeat(40) + i, ip)).status;
       const blockedGood = (await dl(many[5].deviceToken, ip)).status;
