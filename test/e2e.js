@@ -754,6 +754,93 @@ function walk(d) { let out = []; if (!fs.existsSync(d)) return out; for (const f
       F1.ws.close(); F2.ws.close();
     }
 
+    // ===== 語音壓縮（Opus）與新舊版相容 =====
+    {
+      const G = require('../public/opus-codec');
+      const OC = await G.init(require('opusscript/build/opusscript_native_wasm.js')());
+      const chirp = (n) => { const x = new Int16Array(n); for (let i = 0; i < n; i++) x[i] = Math.round(9000 * Math.sin(2 * Math.PI * (200 * i / 16000 + 1500 * (i / 16000) ** 2 / 2))); return x; };
+      const corr = (x, y, maxD = 500) => { let best = 0; for (let d = 0; d < maxD; d++) { let a = 0, b = 0, c = 0; for (let i = 1600; i < x.length - 1600; i += 2) { const q = y[i + d] || 0; a += x[i] * q; b += x[i] * x[i]; c += q * q; } const r = a / Math.sqrt(b * c || 1); if (r > best) best = r; } return best; };
+      const pcmOf = (bins) => { const n = bins.reduce((k, b) => k + b.length - 4, 0); const out = new Int16Array(n / 2); let o = 0; for (const b of bins) { const v = new Int16Array(b.buffer.slice(b.byteOffset + 4, b.byteOffset + b.length)); out.set(v, o); o += v.length; } return out; };
+      const o1 = await mk('o1', '壓縮甲', 'O1-pass-123'), o2 = await mk('o2', '舊版乙', 'O2-pass-123'), o3 = await mk('o3', '壓縮丙', 'O3-pass-123');
+      const och = await http('POST', '/api/admin/channels', { name: `壓縮頻道-${sfx}`, open: false }, adminTok);
+      const OCH = och.body.channel.id; created.channels.push(OCH);
+      for (const u of [o1, o2, o3]) await http('PUT', `/api/admin/channels/${OCH}/members/${u.id}`, { role: 'member' }, adminTok);
+      const OPUS_HELLO = { audio: { codecs: ['opus', 'pcm'], tx: 'opus' } };
+      const A = await client(await login(o1.username, o1.password), 'opusA', OPUS_HELLO);   // 新版：送壓縮、收壓縮
+      const B = await client(await login(o2.username, o2.password), 'legacyB');             // 舊版 0.5.1：完全不提 audio
+      const C = await client(await login(o3.username, o3.password), 'opusC', { audio: { codecs: ['opus', 'pcm'] } }); // 能收壓縮、送 PCM
+      const wA = A.msgs.find(m => m.t === 'welcome'), wB = B.msgs.find(m => m.t === 'welcome'), wC = C.msgs.find(m => m.t === 'welcome');
+      ok('支援壓縮的連線會談好用 Opus；舊版沒提就維持 PCM', wA.audio && wA.audio.rx === 'opus' && wA.audio.tx === 'opus' && wB.audio.rx === 'pcm' && wB.audio.tx === 'pcm' && wC.audio.rx === 'opus' && wC.audio.tx === 'pcm', JSON.stringify([wA.audio, wB.audio, wC.audio]));
+      for (const c of [A, B, C]) { c.send({ t: 'join', channel: OCH }); await c.wait(m => m.t === 'joined' && m.channel === OCH); }
+
+      // 1) 新版講（Opus）→ 舊版聽到 PCM、新版收到原樣壓縮
+      const src = chirp(16000), enc = OC.createEncoder(); const msgs = [];
+      for (let o = 0; o < src.length; o += 1600) { const p = enc.push(src.slice(o, o + 1600)); if (p.length) msgs.push(Buffer.from(G.frame(p))); }
+      enc.destroy();
+      const gA = await talk(A, OCH);
+      await B.wait(m => m.t === 'talk_start' && m.from === o1.id); await C.wait(m => m.t === 'talk_start' && m.from === o1.id);
+      B.bin = []; C.bin = [];
+      for (const m of msgs) A.ws.send(m);
+      await sleep(900);
+      A.send({ t: 'ptt_stop' });
+      const endB = await B.wait(m => m.t === 'talk_end' && m.from === o1.id);
+      const sentBytes = msgs.reduce((k, m) => k + m.length, 0), gotC = C.bin.reduce((k, b) => k + b.length - 4, 0);
+      const pcmB = pcmOf(B.bin);
+      ok('新版發話時伺服器確認用壓縮格式', gA.t === 'floor_granted' && gA.codec === 'opus', gA.codec);
+      ok('新版講話：舊版（0.5.1）聽到的是可播放的 PCM，聲音正確', Math.abs(pcmB.length - 16000) <= 640 && corr(src, pcmB) > 0.9, `samples=${pcmB.length} corr=${corr(src, pcmB).toFixed(3)}`);
+      ok('新版講話：其他新版收到原樣的壓縮資料（不重新壓縮、不加延遲）', gotC === sentBytes && C.bin.every(b => b.readUInt32BE(0) === gA.streamId), `${gotC}/${sentBytes}`);
+      ok('壓縮後流量不到原本的 1/8（1 秒：PCM 32000 bytes）', sentBytes > 0 && sentBytes * 8 < 32000, sentBytes + ' bytes');
+      ok('壓縮發話的長度照實計算（通話紀錄秒數正確）', endB.lastTalk && Math.abs(endB.lastTalk.durMs - 1000) <= 60, endB.lastTalk && endB.lastTalk.durMs);
+
+      // 2) 舊版講（PCM）→ 新版收到壓縮、可解回正確聲音；講完把不滿 20ms 的尾巴也送出
+      await sleep(400);
+      A.bin = []; C.bin = [];
+      const gB = await talk(B, OCH);
+      await A.wait(m => m.t === 'talk_start' && m.from === o2.id);
+      const srcB = chirp(16000 + 160); // 刻意不是 20ms 的倍數
+      const pcmBuf = Buffer.from(srcB.buffer);
+      for (let o = 0; o < pcmBuf.length; o += 3200) B.ws.send(pcmBuf.subarray(o, Math.min(pcmBuf.length, o + 3200)));
+      await sleep(900);
+      B.send({ t: 'ptt_stop' });
+      await A.wait(m => m.t === 'talk_end' && m.from === o2.id); await C.wait(m => m.t === 'talk_end' && m.from === o2.id);
+      const dec = OC.createDecoder(); const outA = [];
+      for (const b of A.bin) for (const p of G.parseFramed(b.subarray(4))) outA.push(...dec.decode(p));
+      dec.destroy();
+      const gotA = A.bin.reduce((k, b) => k + b.length - 4, 0);
+      ok('舊版講話：新版收到壓縮資料，解開後聲音正確', gB.codec === 'pcm' && corr(srcB, Int16Array.from(outA)) > 0.9 && gotA * 8 < pcmBuf.length, `corr=${corr(srcB, Int16Array.from(outA)).toFixed(3)} bytes=${gotA}`);
+      ok('舊版講話：結尾不足 20ms 的聲音也有送到（不會吃字尾）', outA.length >= srcB.length && outA.length - srcB.length < 320, `${outA.length}/${srcB.length}`);
+      ok('同一段話，兩個新版收到的壓縮資料一樣（只壓縮一次）', C.bin.length === A.bin.length && C.bin.every((b, i) => b.equals(A.bin[i])));
+
+      // 3) 壞掉或偽造的壓縮封包會被丟掉；壓縮也有同樣的「不能比即時快太多」限制
+      await sleep(400);
+      const gA2 = await talk(A, OCH);
+      await B.wait(m => m.t === 'talk_start' && m.from === o1.id && m.streamId === gA2.streamId);
+      B.bin = []; C.bin = [];
+      A.ws.send(Buffer.from([0, 9, 1, 2]));                 // 長度寫 9 但只有 2 bytes
+      A.ws.send(Buffer.from([0, 0]));                       // 長度 0
+      A.ws.send(Buffer.from([0, 2, 0x03, 0x00]));           // code 3 但幀數 0
+      A.ws.send(Buffer.alloc(9000, 1));                     // 太大
+      await sleep(400);
+      const junkDropped = B.bin.length === 0 && C.bin.length === 0;
+      const enc2 = OC.createEncoder(); const big = chirp(16000 * 6); const flood = [];
+      for (let o = 0; o < big.length; o += 1600) { const p = enc2.push(big.slice(o, o + 1600)); if (p.length) flood.push(Buffer.from(G.frame(p))); }
+      enc2.destroy();
+      for (const m of flood) A.ws.send(m);
+      await sleep(900);
+      A.send({ t: 'ptt_stop' });
+      await B.wait(m => m.t === 'talk_end' && m.streamId === gA2.streamId);
+      const relayedB = pcmOf(B.bin).length / 16;
+      ok('格式錯的壓縮封包會被丟掉', junkDropped);
+      ok('壓縮語音一樣會被限制不能送得比即時快太多', relayedB >= 2500 && relayedB <= 4800, Math.round(relayedB) + ' ms');
+
+      const hO = await http('GET', '/api/health');
+      ok('健康檢查顯示支援 Opus、通話紀錄保留 7 天', Array.isArray(hO.body.audioCodecs) && hO.body.audioCodecs.includes('opus') && hO.body.callLogRetentionDays === 7, JSON.stringify([hO.body.audioCodecs, hO.body.callLogRetentionDays]));
+      const pg = await fetch(BASE + '/'); const cspO = pg.headers.get('content-security-policy') || '';
+      const wasmR = await fetch(BASE + '/vendor/opus/opusscript_native_wasm.wasm'); const wasmB = Buffer.from(await wasmR.arrayBuffer());
+      ok('網頁的壓縮模組能載入（WASM 檔案與安全設定正確，且不允許 eval）', wasmR.status === 200 && (wasmR.headers.get('content-type') || '').startsWith('application/wasm') && wasmB.subarray(0, 4).toString('hex') === '0061736d' && cspO.includes("'wasm-unsafe-eval'") && !cspO.includes("'unsafe-eval'"), wasmR.headers.get('content-type'));
+      A.ws.close(); B.ws.close(); C.ws.close();
+    }
+
     // ===== 不保存錄音 =====
     const hist = await http('GET', '/api/history?conv=lobby', null, adminTok), wav = await fetch(BASE + '/audio/0123456789abcdef.wav');
     const h2 = await http('GET', '/api/health');

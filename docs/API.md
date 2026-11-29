@@ -74,7 +74,7 @@ REST API 回應含 `Access-Control-Allow-Origin: *` 與 `Access-Control-Allow-He
   "photoRetentionDays": 7,
   "photoQuotaBytes": 314572800,
   "reportsRetentionDays": 90,
-  "callLogRetentionDays": 90,
+  "callLogRetentionDays": 7,
   "apns": false
 }
 ```
@@ -264,9 +264,9 @@ wss://<host>/ws
 
 #### `hello`（連線後第一則，必送）
 ```json
-{ "t": "hello", "token": "<Bearer token 同一字串>", "resume": { "channel": "lobby" } }
+{ "t": "hello", "token": "<Bearer token 同一字串>", "resume": { "channel": "lobby" }, "audio": { "codecs": ["opus", "pcm"], "tx": "opus" } }
 ```
-`resume.channel` 可省略。成功時 `welcome.resumedChannel` 為恢復後的頻道 id（沒有則為 `null`），並可能接著收到 `joined`（`resumed: true`）。
+`resume.channel` 可省略。`audio` 可省略（= 舊版，只收發 PCM）；說明見「4.5 語音壓縮（Opus）」。成功時 `welcome.resumedChannel` 為恢復後的頻道 id（沒有則為 `null`），並可能接著收到 `joined`（`resumed: true`）。
 
 #### `join` — 切換目前頻道
 ```json
@@ -612,7 +612,7 @@ wss://<host>/ws
 
 建議客戶端約每 **100 ms** 送一包：100 ms × 16000 × 2 = **3200 位元組**。包大小不必精確，但單包須小於 WebSocket 上限（256 KiB）。整段發話位元組上限約 60 秒 × 32000 ≈ 1.92 MB（以累計計算，超長封包會被丟棄）。
 
-頻寬約 32 KB/s。目前沒有 Opus／丟包補償；網路不穩時接收端可能聽到斷續。
+頻寬約 32 KB/s（256 kbps）。支援的客戶端可改用 Opus 壓縮，約 2.2 KB/s（見 4.5）。
 
 ### 4.2 客戶端 → 伺服器
 在收到 `floor_granted` 之後、`ptt_stop`／`floor_revoked` 之前，送 **binary** WebSocket 影格：
@@ -861,7 +861,7 @@ offset 4: pcm s16le ...          —— 與發送端送出的位元組相同
 
 ## 15. 通話紀錄
 
-不存音訊。欄位：說話者、頻道或私訊對象、開始時間、長度、是否被插話。保留 90 天。
+不存音訊。欄位：說話者、頻道或私訊對象、開始時間、長度、是否被插話。只保留 7 天：開機時與每小時自動刪除超過 7 天的紀錄。
 
 - `GET /api/calls` 或 `GET /api/call-logs`：一般使用者看自己參與的；公司管理員與調度員看該公司
 - 加上 `?format=csv` 可匯出
@@ -891,3 +891,25 @@ offset 4: pcm s16le ...          —— 與發送端送出的位元組相同
 - 通話紀錄 CSV 匯出會在以 `= + - @` 開頭的欄位前加 `'`，避免 Excel 公式注入。
 - 公司管理員重新啟用帳號時也檢查人數上限（`403 seat_limit`）。
 - 邀請連結網址只會是 `http(s)://`；可設環境變數 `PUBLIC_URL` 固定網址。
+
+### 4.5 語音壓縮（Opus，2026-11 新增，向下相容）
+- 客戶端在 `hello.audio` 宣告：`codecs` 含 `"opus"` 表示**能收** Opus；`tx: "opus"` 表示**想送** Opus。
+- `welcome.audio = { rx, tx, sampleRate: 16000, frameMs: 20 }`：伺服器決定的結果。只有 `welcome.audio.tx === "opus"` 時才可以送 Opus；
+  `floor_granted.codec`（`"opus"` 或 `"pcm"`）是這次發話要用的格式。沒有 `audio`（0.5.1 以前的 App、iOS 目前版本）一律 PCM，行為不變。
+- Opus 參數：16 kHz、單聲道、每格 20 ms（320 取樣）、VOIP 模式、約 16 kbps。
+- 二進位影格內容（客戶端 → 伺服器，以及伺服器 → 收 Opus 的客戶端在 4 位元組 `streamId` 之後）：
+  ```
+  [u16 BE 長度][Opus 封包] [u16 BE 長度][Opus 封包] …   （建議約 100 ms = 5 格一則；單一封包 ≤ 1275 bytes、一則 ≤ 8000 bytes）
+  ```
+- 伺服器依每個接收端各自決定格式：Opus → Opus 原樣轉送；Opus → PCM 接收端時即時解碼；PCM 發話 → Opus 接收端時即時壓縮（同一段話只壓一次），
+  講完時把不足 20 ms 的尾巴補零送出，再送 `talk_end`。全部只在記憶體中進行，不保存聲音。
+- 時長與限速以 Opus 封包標頭（TOC）算出的取樣數計算，跟 PCM 一樣：最多 60 秒、不能比即時快 3 秒以上。格式錯的影格直接丟棄。
+- 網頁使用 `/vendor/opus/`（libopus WebAssembly），CSP 需要 `'wasm-unsafe-eval'`；載入失敗或使用者關掉「省流量」時自動用 PCM。
+- 環境變數 `OPUS_DISABLED=1` 可讓伺服器完全關閉 Opus（所有人回到 PCM）。
+
+## 5. 伺服器保持清醒（Render 免費方案）
+- `lib/keepalive.js`：台灣時間 `KEEPALIVE_HOURS`（預設 `4-20`）內，每 `KEEPALIVE_INTERVAL_MIN`（預設 10）分鐘從 `PUBLIC_URL` 戳自己的 `/api/health`。`KEEPALIVE=off` 關閉。
+- `.github/workflows/keepalive.yml`：GitHub Actions 同時段每 10 分鐘戳一次（清晨第一次叫醒與備援）。
+- 時數：每天 16 小時，31 天最多 496 小時；Render 免費每月 750 小時是整個工作區共用（其他免費服務也算在內），所以不做 24 小時。
+- `/api/health` 不查資料庫，所以 Neon 資料庫閒置時仍會休眠。
+

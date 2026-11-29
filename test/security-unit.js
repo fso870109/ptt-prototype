@@ -19,5 +19,61 @@ const ok = (name, cond, extra = '') => { cond ? pass++ : fail++; console.log(con
   ok('雜湊在背景執行緒進行，計時器照常跑', ticks >= 3, 'ticks=' + ticks);
   const csv = new CallLog({ kind: 'json' }).toCsv([{ id: 'k1', kind: 'channel', channelName: '=HYPERLINK("http://evil")', peerName: '+1', fromName: '@SUM(A1)', startedAt: 0, durMs: 1000, preempted: false }]);
   ok('CSV 匯出會擋公式注入', csv.includes(`"'=HYPERLINK(""http://evil"")"`) && csv.includes(`"'+1"`) && csv.includes(`"'@SUM(A1)"`));
+  // 通話紀錄只留 7 天：舊資料一清理就刪掉，查詢也看不到
+  {
+    const { CALLLOG_RETENTION_MS } = require('../lib/calllog');
+    const os = require('os'), path = require('path'), fs = require('fs');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cl-'));
+    const cl = new CallLog({ kind: 'json', dataDir: dir });
+    await cl.init();
+    const day = 864e5, t = Date.now();
+    for (const [id, age] of [['old', 8 * day], ['edge', 7 * day + 60e3], ['new', 6 * day], ['now', 0]]) cl.rows.push({ id, orgId: 'o', conv: 'c', kind: 'channel', from: 'u', ts: t - age, startedAt: t - age, durMs: 1000 });
+    const seen = (await cl.list({ orgId: 'o', limit: 100 })).map(r => r.id).sort().join(',');
+    const r = await cl.cleanup();
+    ok('通話紀錄保留期是 7 天', CALLLOG_RETENTION_MS === 7 * day);
+    ok('超過 7 天的通話紀錄查不到', seen === 'new,now', seen);
+    ok('自動清理會刪掉超過 7 天的通話紀錄（含既有資料）', r.removed === 2 && cl.rows.map(x => x.id).sort().join(',') === 'new,now', JSON.stringify(r));
+  }
+  // 營業時間保持清醒：時段判斷與每月時數
+  {
+    const K = require('../lib/keepalive');
+    const tp = (h, m = 0) => Date.UTC(2026, 10, 30, h - 8, m); // 台灣時間 h:m
+    const w = K.parseHours('4-20');
+    ok('保持清醒：台灣 04:00 起、19:59 仍在、20:00 停', !K.inWindow(tp(3, 59), w) && K.inWindow(tp(4, 0), w) && K.inWindow(tp(19, 59), w) && !K.inWindow(tp(20, 0), w) && !K.inWindow(tp(23, 0), w));
+    const night = K.parseHours('22-6');
+    ok('保持清醒：可設定跨午夜時段', K.inWindow(tp(23), night) && K.inWindow(tp(5), night) && !K.inWindow(tp(12), night));
+    const c = K.config({ PUBLIC_URL: 'https://x.example/' });
+    ok('保持清醒：預設每天 16 小時、每月最多 496 小時（低於免費 750 小時）', c.enabled && c.hoursPerDay === 16 && c.maxHoursPerMonth === 496 && c.interval === 10 && c.url === 'https://x.example');
+    ok('保持清醒：沒有網址或設為 off 就不啟動；間隔不會超過 14 分鐘', !K.config({}).enabled && !K.config({ PUBLIC_URL: 'https://x', KEEPALIVE: 'off' }).enabled && K.config({ PUBLIC_URL: 'https://x', KEEPALIVE_INTERVAL_MIN: '60' }).interval === 14);
+  }
+  // 語音壓縮：封包解析與長度計算（RFC 6716）
+  {
+    const G = require('../public/opus-codec');
+    ok('Opus 長度：20ms SILK 一格 = 320 取樣', G.packetSamples(Uint8Array.from([(9 << 3) | 0, 1])) === 320);
+    ok('Opus 長度：2.5ms CELT 兩格 = 80 取樣；code 3 讀幀數', G.packetSamples(Uint8Array.from([(16 << 3) | 1, 1])) === 80 && G.packetSamples(Uint8Array.from([(11 << 3) | 3, 2, 0])) === 1920);
+    ok('Opus 長度：超過 120ms 或幀數 0 視為壞封包', G.packetSamples(Uint8Array.from([(11 << 3) | 3, 3])) === 0 && G.packetSamples(Uint8Array.from([(16 << 3) | 3, 0])) === 0 && G.packetSamples(new Uint8Array(0)) === 0);
+    const fr = G.frame([Uint8Array.from([1, 2, 3]), Uint8Array.from([4])]);
+    const back = G.parseFramed(fr);
+    ok('Opus 分格：打包再拆開一致；截斷的資料拒絕', back.length === 2 && back[0].join() === '1,2,3' && back[1].join() === '4' && G.parseFramed(fr.subarray(0, fr.length - 1)) === null && G.parseFramed(Uint8Array.from([0, 0])) === null);
+    const OC = await G.init(require('opusscript/build/opusscript_native_wasm.js')());
+    const e = OC.createEncoder(), d = OC.createDecoder();
+    const x = new Int16Array(16000); for (let i = 0; i < x.length; i++) x[i] = Math.round(9000 * Math.sin(2 * Math.PI * (200 * i / 16000 + 1500 * (i / 16000) ** 2 / 2)));
+    const pk = []; for (let o = 0; o < x.length; o += 1000) pk.push(...e.push(x.slice(o, o + 1000))); pk.push(...e.flush());
+    const y = []; let bytes = 0; for (const p of pk) { bytes += p.length; y.push(...d.decode(p)); }
+    let best = 0; for (let dd = 0; dd < 300; dd++) { let a = 0, b = 0, cc = 0; for (let i = 1000; i < 15000; i++) { a += x[i] * y[i + dd]; b += x[i] ** 2; cc += y[i + dd] ** 2; } best = Math.max(best, a / Math.sqrt(b * cc)); }
+    ok('Opus 壓縮再解開：聲音相關度 > 0.95、1 秒約 2KB（PCM 32KB）', best > 0.95 && bytes < 3000 && pk.length === 50, `corr=${best.toFixed(3)} bytes=${bytes} pk=${pk.length}`);
+    // 反覆建立／釋放不會漏記憶體或互相干擾
+    for (let i = 0; i < 300; i++) { const e2 = OC.createEncoder(), d2 = OC.createDecoder(); d2.decode(e2.encodeFrame(x.slice(0, 320))); e2.destroy(); d2.destroy(); }
+    const y2 = d.decode(e.encodeFrame(x.slice(320, 640)));
+    ok('Opus：反覆建立／釋放 300 次後仍正常', y2.length === 320);
+    // 網頁用的版本（改掉 new Function 以符合 CSP）跟原版結果一模一樣
+    const W = await G.init(require('../public/vendor/opus/opusscript_native_wasm.js')());
+    const e3 = OC.createEncoder(), e4 = W.createEncoder(), d4 = W.createDecoder();
+    let same = true; for (let o = 0; o < 3200; o += 320) { const p3 = e3.encodeFrame(x.slice(o, o + 320)), p4 = e4.encodeFrame(x.slice(o, o + 320)); if (p3.join() !== p4.join()) same = false; d4.decode(p4); }
+    const glue = require('fs').readFileSync(require('path').join(__dirname, '../public/vendor/opus/opusscript_native_wasm.js'), 'utf8');
+    ok('網頁版 Opus（符合 CSP 的修改版）壓縮結果與原版完全相同', same && !glue.includes('qb(m).apply'));
+    e3.destroy(); e4.destroy(); d4.destroy();
+    e.destroy(); d.destroy();
+  }
   console.log(`\n${pass}/${pass + fail} 通過`); process.exit(fail ? 1 : 0);
 })();

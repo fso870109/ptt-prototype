@@ -1,0 +1,22 @@
+# 營業時間叫醒 Geelo 伺服器（免費：公開 repo 的 GitHub Actions 不計費）
+# 台灣時間 04:00–19:59 每 10 分鐘一次 = UTC 20:00–11:59。
+# 注意：GitHub 排程可能延遲幾分鐘；repo 60 天沒有任何活動時 GitHub 會自動停用排程，需要到 Actions 頁面按「Enable」。
+# 伺服器本身也會在同一時段每 10 分鐘戳自己一次（lib/keepalive.js），這裡是第二道保險、負責清晨第一次叫醒。
+name: keepalive
+on:
+  schedule:
+    - cron: '*/10 20-23,0-11 * * *'
+  workflow_dispatch: {}
+permissions: {}
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Ping health
+        run: |
+          for i in 1 2 3; do
+            if curl -fsS -m 60 -A geelo-keepalive-gha "https://ptt-prototype.onrender.com/api/health?keepalive=gha" -o /dev/null; then echo ok; exit 0; fi
+            sleep 20
+          done
+          echo "health check failed (server may be waking up)"; exit 0

@@ -14,8 +14,10 @@ const Orgs = require('./lib/orgs');
 const Billing = require('./lib/billing');
 const Stt = require('./lib/stt');
 const { Reports } = require('./lib/reports');
-const { CallLog } = require('./lib/calllog');
+const { CallLog, CALLLOG_RETENTION_MS } = require('./lib/calllog');
 const Apns = require('./lib/apns');
+const GeeloOpus = require('./public/opus-codec');
+const KeepAlive = require('./lib/keepalive');
 const createExtra = require('./lib/http-extra');
 
 const PORT = +process.env.PORT || 8800;
@@ -30,6 +32,17 @@ const STALL_MS = 3000;
 const BYTES_PER_MS = SAMPLE_RATE * 2 / 1000; // 16kHz 16-bit 單聲道 = 每毫秒 32 bytes
 const MAX_FRAME_BYTES = 16000;               // 一包最多約 0.5 秒音訊
 const AUDIO_BURST_MS = 3000;                 // 允許比即時多送 3 秒（含聲控的預錄音）
+const MAX_OPUS_MSG_BYTES = 8000;             // 壓縮後一則最多 8KB（正常 100ms 約 250 bytes）
+// 語音壓縮（Opus）：新版 App/網頁會在 hello 說自己支援；舊版（0.5.1 以前）沒說就照舊收發 PCM。
+// 伺服器只在記憶體裡即時轉換（壓縮 ↔ 未壓縮），不保存任何聲音。
+let Opus = null;
+if (process.env.OPUS_DISABLED !== '1') {
+  try {
+    GeeloOpus.init(require('opusscript/build/opusscript_native_wasm.js')())
+      .then(c => { Opus = c; console.log('[opus] ready'); })
+      .catch(e => console.error('[opus] init failed, PCM only:', e.message));
+  } catch (e) { console.error('[opus] unavailable, PCM only:', e.message); }
+}
 /** 令牌桶限速：rate = 每秒補充數，burst = 上限 */
 function takeToken(b, rate, burst) { const t = Date.now(); b.t = Math.min(burst, b.t + (t - b.at) / 1000 * rate); b.at = t; if (b.t < 1) return false; b.t -= 1; return true; }
 const SESSION_DAYS = 30;
@@ -267,6 +280,64 @@ function prioFor(u, conv) {
   if (isDm(conv)) return CH_ROLES.member.prio;
   const r = roleIn(u, chById(conv)); return r ? CH_ROLES[r].prio : -1;
 }
+// ---------- 語音轉送（PCM／Opus 依每個聽眾的連線各自決定） ----------
+function keepAliveInfo() { const c = KeepAlive.config(); return { enabled: c.enabled, taipeiHours: `${c.win.start}-${c.win.end}`, intervalMin: c.interval }; }
+function wantsOpus(s) { return !!(Opus && s.audio && s.audio.rx === 'opus'); }
+function withSid(sid, payload) { const out = Buffer.allocUnsafe(4 + payload.length); out.writeUInt32BE(sid, 0); Buffer.from(payload.buffer, payload.byteOffset, payload.length).copy(out, 4); return out; }
+function listenerSockets(conv, fromId) {
+  const list = [];
+  for (const id of recipients(conv)) if (id !== fromId) { const o = online.get(id); if (o) for (const s of o.sockets) if (s.readyState === 1) list.push(s); }
+  return list;
+}
+function relayAudio(fl, conv, fromId, buf, pkts) {
+  const socks = listenerSockets(conv, fromId);
+  if (!socks.length) return;
+  let outPcm = null, outOpus = null;
+  try {
+    for (const s of socks) {
+      if (wantsOpus(s)) {
+        if (outOpus === null) {
+          if (pkts) outOpus = withSid(fl.streamId, buf);                       // 本來就是壓縮的，原樣轉送
+          else {                                                                // PCM → Opus（舊版 App 講話、新版聽）
+            if (!fl.enc) fl.enc = Opus.createEncoder();
+            const pcm = new Int16Array(buf.length / 2); Buffer.from(pcm.buffer).set(buf);
+            const p = fl.enc.push(pcm);
+            outOpus = p.length ? withSid(fl.streamId, GeeloOpus.frame(p)) : false;
+          }
+        }
+        if (outOpus) s.send(outOpus);
+      } else {
+        if (outPcm === null) {
+          if (!pkts) outPcm = withSid(fl.streamId, buf);                         // PCM 原樣轉送
+          else {                                                                // Opus → PCM（新版講話、舊版或 iOS 聽）
+            if (!Opus) return;
+            if (!fl.dec) fl.dec = Opus.createDecoder();
+            const parts = pkts.map(p => fl.dec.decode(p)); let n = 0; for (const a of parts) n += a.length;
+            const pcm = new Int16Array(n); let o = 0; for (const a of parts) { pcm.set(a, o); o += a.length; }
+            outPcm = withSid(fl.streamId, new Uint8Array(pcm.buffer));
+          }
+        }
+        s.send(outPcm);
+      }
+    }
+  } catch (e) { console.error('[audio]', e.message); }
+}
+function flushAudio(f, conv) {
+  try {
+    if (f.enc) {
+      const p = f.enc.flush();
+      if (p.length) { const out = withSid(f.streamId, GeeloOpus.frame(p)); for (const s of listenerSockets(conv, f.userId)) if (wantsOpus(s)) s.send(out); }
+    }
+  } catch (e) { console.error('[audio flush]', e.message); }
+  if (f.enc) { f.enc.destroy(); f.enc = null; }
+  if (f.dec) { f.dec.destroy(); f.dec = null; }
+}
+function negotiateAudio(ws, a) {
+  const codecs = a && Array.isArray(a.codecs) ? a.codecs : [];
+  const ok = !!Opus && codecs.includes('opus');
+  ws.audio = { rx: ok ? 'opus' : 'pcm', tx: ok && a.tx === 'opus' ? 'opus' : 'pcm' };
+  return { ...ws.audio, sampleRate: SAMPLE_RATE, frameMs: 20 };
+}
 function endFloor(conv, reason, extra = {}) {
   const f = floors.get(conv); if (!f) return;
   floors.delete(conv); clearTimeout(f.timer);
@@ -295,6 +366,7 @@ function endFloor(conv, reason, extra = {}) {
       ts: now()
     }).catch(e => console.error('[calllog]', e.message));
   }
+  flushAudio(f, conv);
   broadcastConv(conv, { t: 'talk_end', conv, streamId: f.streamId, from: f.userId, reason, mode: f.mode, lastTalk: info, ...extra });
   if (info && !isDm(conv)) for (const id of online.keys()) { const u = viewerOf(id); if (u && roleIn(u, chById(conv))) sendUser(id, { t: 'channel_activity', channel: conv, last: info.ts, lastTalk: info }); }
 }
@@ -405,16 +477,16 @@ function rememberChannel(u, chId) {
 }
 
 // ---------- HTTP ----------
-const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json; charset=utf-8', '.webmanifest': 'application/manifest+json', '.png': 'image/png', '.svg': 'image/svg+xml', '.csv': 'text/csv; charset=utf-8' };
+const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json; charset=utf-8', '.webmanifest': 'application/manifest+json', '.png': 'image/png', '.svg': 'image/svg+xml', '.csv': 'text/csv; charset=utf-8', '.wasm': 'application/wasm' };
 function cors(res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, PUT, DELETE, OPTIONS');
 }
 function json(res, code, obj) { cors(res); res.writeHead(code, { 'Content-Type': MIME['.json'], 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' }); res.end(JSON.stringify(obj)); }
-// 網頁的安全標頭：只允許載入本站的程式碼；地圖圖磚來自 OpenStreetMap；禁止被別的網站嵌入（防點擊劫持）
+// 網頁的安全標頭：只允許載入本站的程式碼（'wasm-unsafe-eval' 只放行 WebAssembly，用在語音壓縮 Opus，不允許 eval 字串）；地圖圖磚來自 OpenStreetMap；禁止被別的網站嵌入（防點擊劫持）
 const CSP = [
-  "default-src 'self'", "script-src 'self'", "style-src 'self' 'unsafe-inline'",
+  "default-src 'self'", "script-src 'self' 'wasm-unsafe-eval'", "style-src 'self' 'unsafe-inline'",
   "img-src 'self' data: blob: https://*.tile.openstreetmap.org https://tile.openstreetmap.org",
   "connect-src 'self' ws: wss:", "media-src 'self' blob:", "worker-src 'self'", "manifest-src 'self'",
   "object-src 'none'", "base-uri 'self'", "form-action 'self'", "frame-ancestors 'none'"
@@ -596,7 +668,7 @@ async function api(req, res, p, url) {
   const method = req.method;
   if (p === '/api/health') {
     // 健康檢查會被 Render 頻繁呼叫：不查資料庫（讓 Neon 閒置時能休眠、省免費額度），也不公開使用者／公司數量
-    return json(res, 200, { ok: true, storage: store.kind, maxTalkMs: MAX_TALK_MS, talkCooldownMs: TALK_COOLDOWN_MS, talkModes: TALK_MODES, storesAudio: false, serverStt: false, photoRetentionDays: PHOTO_RETENTION_MS / 864e5, photoQuotaBytes: PHOTO_QUOTA_BYTES, reportsRetentionDays: 90, callLogRetentionDays: 90, apns: Apns.enabled() });
+    return json(res, 200, { ok: true, storage: store.kind, maxTalkMs: MAX_TALK_MS, talkCooldownMs: TALK_COOLDOWN_MS, talkModes: TALK_MODES, storesAudio: false, serverStt: false, photoRetentionDays: PHOTO_RETENTION_MS / 864e5, photoQuotaBytes: PHOTO_QUOTA_BYTES, reportsRetentionDays: 90, callLogRetentionDays: CALLLOG_RETENTION_MS / 864e5, audioCodecs: Opus ? ['opus', 'pcm'] : ['pcm'], keepAlive: keepAliveInfo(), apns: Apns.enabled() });
   }
   if (await extra.publicApi(req, res, p, method)) return;
   if (p === '/api/login' && method === 'POST') {
@@ -868,13 +940,23 @@ wss.on('connection', (ws) => {
       const fl = floors.get(ws.talking);
       if (!fl || fl.ws !== ws) return;
       const buf = Buffer.from(data);
-      // 一包最多約 0.5 秒、長度須為偶數（16-bit）；送得比即時快超過 2 秒就丟掉，避免灌爆聽眾的網路
-      if (!buf.length || buf.length > MAX_FRAME_BYTES || buf.length % 2) return;
-      if (fl.bytes + buf.length > BYTES_PER_MS * (now() - fl.startedAt + AUDIO_BURST_MS)) return;
-      if (fl.bytes + buf.length > SAMPLE_RATE * 2 * (MAX_TALK_MS / 1000 + 1)) return;
-      fl.bytes += buf.length; fl.lastAudio = now(); // 只計長度，不保留音訊
-      const out = Buffer.allocUnsafe(4 + buf.length); out.writeUInt32BE(fl.streamId, 0); buf.copy(out, 4);
-      for (const id of recipients(ws.talking)) if (id !== me.id) { const o = online.get(id); for (const s of o.sockets) if (s.readyState === 1) s.send(out); }
+      let pkts = null, eqBytes;
+      if (fl.txOpus) {
+        // 壓縮格式：[u16 長度][Opus 封包]…；用封包標頭算出實際秒數，限制跟 PCM 一樣
+        if (!buf.length || buf.length > MAX_OPUS_MSG_BYTES) return;
+        pkts = GeeloOpus.parseFramed(buf); if (!pkts) return;
+        let samples = 0; for (const p of pkts) { const n = GeeloOpus.packetSamples(p); if (!n) return; samples += n; }
+        eqBytes = samples * 2;
+      } else {
+        // 一包最多約 0.5 秒、長度須為偶數（16-bit）
+        if (!buf.length || buf.length > MAX_FRAME_BYTES || buf.length % 2) return;
+        eqBytes = buf.length;
+      }
+      // 送得比即時快超過 3 秒就丟掉，避免灌爆聽眾的網路
+      if (fl.bytes + eqBytes > BYTES_PER_MS * (now() - fl.startedAt + AUDIO_BURST_MS)) return;
+      if (fl.bytes + eqBytes > SAMPLE_RATE * 2 * (MAX_TALK_MS / 1000 + 1)) return;
+      fl.bytes += eqBytes; fl.lastAudio = now(); // 只計長度，不保留音訊
+      relayAudio(fl, ws.talking, me.id, buf, pkts);
       return;
     }
     // 控制訊息限速：每條連線每秒平均 20 則（可短暫衝到 40）；文字／警報另有更嚴的限制
@@ -893,7 +975,7 @@ wss.on('connection', (ws) => {
       o.sockets.add(ws);
       const want = (m.resume && m.resume.channel) || u.lastChannel;
       if (!o.channel && want && canAccess(u, want) && roleIn(u, chById(want))) o.channel = want;
-      send(ws, { t: 'welcome', user: publicUser(u), org: publicOrgFor(u), channels: channelsFor(u), dms: dmSummaries(u.id), online: onlineList(u), alerts: alertsVisibleTo(u), roles: CH_ROLES, queue: isDispatcher(u) ? queueView(orgIdOf(u)) : [], dispatchers: isDispatcher(u) ? dispatchersOnline(u) : [], serverTime: now(), resumedChannel: o.channel || null });
+      send(ws, { t: 'welcome', user: publicUser(u), org: publicOrgFor(u), channels: channelsFor(u), dms: dmSummaries(u.id), online: onlineList(u), alerts: alertsVisibleTo(u), roles: CH_ROLES, queue: isDispatcher(u) ? queueView(orgIdOf(u)) : [], dispatchers: isDispatcher(u) ? dispatchersOnline(u) : [], serverTime: now(), resumedChannel: o.channel || null, audio: negotiateAudio(ws, m.audio) });
       if (o.channel) { send(ws, { t: 'joined', channel: o.channel, resumed: true }); broadcastPresence(o.channel); }
       broadcastOnline();
       for (const [conv, f] of floors) if (recipients(conv).includes(u.id) && f.userId !== u.id) send(ws, { t: 'talk_start', conv, streamId: f.streamId, from: f.userId, fromName: nameOf(f.userId), prio: f.prio, mode: f.mode });
@@ -958,10 +1040,10 @@ wss.on('connection', (ws) => {
             endFloor(conv, 'preempted', { by: me.id, byName: me.displayName });
           } else return send(ws, { t: 'floor_denied', conv, reason: 'busy', by: cur.userId, byName: nameOf(cur.userId), mode });
         } else if (cur) endFloor(conv, 'restart');
-        const f = { userId: me.id, ws, streamId: streamSeq++, prio, mode, bytes: 0, startedAt: now(), lastAudio: now() };
+        const f = { userId: me.id, ws, streamId: streamSeq++, prio, mode, bytes: 0, startedAt: now(), lastAudio: now(), txOpus: !!(Opus && ws.audio && ws.audio.tx === 'opus') };
         f.timer = setTimeout(() => { if (floors.get(conv) === f) { if (TALK_COOLDOWN_MS) talkCooldown.set(me.id + '|' + conv, now() + TALK_COOLDOWN_MS); endFloor(conv, 'timeout'); send(ws, { t: 'floor_revoked', conv, reason: 'timeout', maxMs: MAX_TALK_MS, cooldownMs: TALK_COOLDOWN_MS }); } }, MAX_TALK_MS);
         floors.set(conv, f); ws.talking = conv;
-        send(ws, { t: 'floor_granted', conv, streamId: f.streamId, prio, mode, maxMs: MAX_TALK_MS });
+        send(ws, { t: 'floor_granted', conv, streamId: f.streamId, prio, mode, maxMs: MAX_TALK_MS, codec: f.txOpus ? 'opus' : 'pcm' });
         broadcastConv(conv, { t: 'talk_start', conv, streamId: f.streamId, from: me.id, fromName: me.displayName, prio, mode, toName: isDm(conv) ? nameOf(dmParts(conv).find(x => x !== me.id)) : undefined }, me.id);
         notifyTalkStart(conv, me, f.streamId).catch(e => console.error('[apns]', e.message));
         break;
@@ -1139,5 +1221,6 @@ setInterval(() => {
     }
   }, 30000);
   server.listen(PORT, () => console.log(`[ptt] listening on :${PORT} (storage=${store.kind})`));
+  KeepAlive.start();
 })().catch(e => { console.error('[ptt] startup failed', e); process.exit(1); });
 for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, async () => { try { await store.close(); } catch {} process.exit(0); });

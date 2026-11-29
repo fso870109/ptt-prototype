@@ -10,6 +10,7 @@ const store = {
   get shareLoc() { return localStorage.getItem('ptt_share_loc') === '1'; }, set shareLoc(v) { localStorage.setItem('ptt_share_loc', v ? '1' : '0'); },
   get org() { return localStorage.getItem('ptt_org') || ''; }, set org(v) { v ? localStorage.setItem('ptt_org', v) : localStorage.removeItem('ptt_org'); },
   // 講話方式：hold＝按住講話、lock＝鎖定講話（點一下開始、再點一下停止）、vox＝聲控
+  get saveData() { return localStorage.getItem('ptt_codec') !== 'pcm'; }, set saveData(v) { localStorage.setItem('ptt_codec', v ? 'opus' : 'pcm'); },
   get cueTones() { return localStorage.getItem('ptt_cue_tones') !== '0'; }, set cueTones(v) { localStorage.setItem('ptt_cue_tones', v ? '1' : '0'); },
   get talkMode() { const v = localStorage.getItem('ptt_talk_mode'); return ['hold', 'lock', 'vox'].includes(v) ? v : 'hold'; }, set talkMode(v) { localStorage.setItem('ptt_talk_mode', v); },
   get voxSens() { const v = parseInt(localStorage.getItem('ptt_vox_sens'), 10); return isNaN(v) ? 50 : Math.max(0, Math.min(100, v)); }, set voxSens(v) { localStorage.setItem('ptt_vox_sens', String(v)); },
@@ -195,6 +196,64 @@ function playPcm(streamId, int16) {
   st.nextTime += buf.duration;
 }
 
+// ---------- 語音壓縮（Opus，約 16 kbps；原始 PCM 是 256 kbps） ----------
+// 載入失敗（舊瀏覽器、不支援 WebAssembly）或關掉「省流量」時，自動用原本的 PCM，跟舊版完全相容。
+const Codec = { api: null, loading: null, rx: false, tx: false, enc: null, decs: new Map() };
+function loadScript(src) { return new Promise((ok, bad) => { const el = document.createElement('script'); el.src = src; el.onload = ok; el.onerror = () => bad(new Error('load ' + src)); document.head.appendChild(el); }); }
+function loadCodec() {
+  if (Codec.loading) return Codec.loading;
+  if (!store.saveData || typeof WebAssembly !== 'object') return (Codec.loading = Promise.resolve(null));
+  Codec.loading = (async () => {
+    try {
+      await loadScript('/vendor/opus/opusscript_native_wasm.js');
+      await loadScript('/opus-codec.js');
+      const factory = window.Module; if (typeof factory !== 'function') throw new Error('no module');
+      // 這個 WASM 版本預設用「同步」下載，瀏覽器主執行緒不允許：先非同步下載並編譯，再在初始化時直接建立實例
+      const url = '/vendor/opus/opusscript_native_wasm.wasm';
+      const mod = await (WebAssembly.compileStreaming ? WebAssembly.compileStreaming(fetch(url)).catch(() => null) : null)
+        || await WebAssembly.compile(await (await fetch(url)).arrayBuffer());
+      const instantiateWasm = (imports, done) => done(new WebAssembly.Instance(mod, imports), mod);
+      Codec.api = await window.GeeloOpus.init(factory({ instantiateWasm, locateFile: f => '/vendor/opus/' + f }));
+      EventLog.add('codec', 'opus ready');
+      return Codec.api;
+    } catch (e) { EventLog.add('codec', 'opus unavailable: ' + e.message); return null; }
+  })();
+  return Codec.loading;
+}
+function codecHello() { return Codec.api && store.saveData ? { codecs: ['opus', 'pcm'], tx: 'opus' } : { codecs: ['pcm'], tx: 'pcm' }; }
+function codecStatusText() {
+  if (!store.saveData) return '目前：未壓縮（約 256 kbps）';
+  if (Codec.rx || Codec.tx) return '目前：已壓縮（約 17 kbps，省約 93% 流量）';
+  if (!Codec.api) return '目前：此瀏覽器不支援壓縮，使用未壓縮';
+  return '目前：連線後啟用';
+}
+function updateCodecStatus() { const el = $('#codecStatus'); if (el) el.textContent = codecStatusText(); }
+function codecDecode(sid, payload) {
+  const pkts = window.GeeloOpus.parseFramed(new Uint8Array(payload));
+  if (!pkts) return null;
+  let d = Codec.decs.get(sid); if (!d) { d = Codec.api.createDecoder(); Codec.decs.set(sid, d); }
+  const parts = []; let n = 0;
+  for (const p of pkts) { try { const a = d.decode(p); parts.push(a); n += a.length; } catch {} }
+  const out = new Int16Array(n); let o = 0; for (const a of parts) { out.set(a, o); o += a.length; }
+  return out;
+}
+function codecEndStream(sid) { const d = Codec.decs.get(sid); if (d) { d.destroy(); Codec.decs.delete(sid); } }
+function codecResetDecoders() { for (const d of Codec.decs.values()) d.destroy(); Codec.decs.clear(); }
+/** 把一包 PCM 變成要送出去的資料（壓縮時可能先留著不滿 20ms 的尾巴） */
+function encodeOut(pkt) {
+  if (!S.txOpus) return pkt.buffer;
+  if (!Codec.enc) Codec.enc = Codec.api.createEncoder();
+  const p = Codec.enc.push(pkt);
+  return p.length ? window.GeeloOpus.frame(p).buffer : null;
+}
+function encodeFlush() {
+  if (!Codec.enc) return null;
+  const p = Codec.enc.flush(); Codec.enc.destroy(); Codec.enc = null;
+  return p.length ? window.GeeloOpus.frame(p).buffer : null;
+}
+function wsSendAudio(pkt) { const b = encodeOut(pkt); if (b && S.ws && S.ws.readyState === 1) S.ws.send(b); }
+loadCodec();
+
 // ---------- 錄音 ----------
 let mic = null, micNode = null, micSrc = null, micStopTimer = null, ds = null;
 async function ensureMic() {
@@ -254,7 +313,7 @@ function makeDownsampler(inRate, outRate) {
   };
 }
 function sendAudio(pkt) {
-  if (S.granted && S.ws && S.ws.readyState === 1) S.ws.send(pkt.buffer);
+  if (S.granted && S.ws && S.ws.readyState === 1) wsSendAudio(pkt);
   else if (S.pressing && !S.granted) { S.pending.push(pkt); if (S.pending.length > 30) S.pending.shift(); }
 }
 
@@ -283,6 +342,7 @@ function stopTalk(why) {
   btn.classList.remove('locked');
   if (!S.pressing) { if (wasLocked) updateTalkStatus(); return; }
   S.pressing = false;
+  if (S.granted) { const tail = encodeFlush(); if (tail && S.ws && S.ws.readyState === 1) S.ws.send(tail); }
   wsSend({ t: 'ptt_stop' });
   S.granted = false; S.pending = [];
   stopCaptions();
@@ -600,12 +660,20 @@ function connect() {
   ws.binaryType = 'arraybuffer'; S.ws = ws;
   setConn('wait', S.retry ? `重新連線中…（第 ${S.retry} 次）` : '連線中…');
   EventLog.add('ws', S.retry ? 'reconnect attempt ' + S.retry : 'connecting');
-  ws.onopen = () => {
+  ws.onopen = async () => {
+    // 等壓縮模組最多 1.5 秒（通常早就載好了）；來不及就先用 PCM，下次重連再用壓縮
+    await Promise.race([loadCodec(), new Promise(r => setTimeout(r, 1500))]);
+    if (S.ws !== ws || ws.readyState !== 1) return;
     EventLog.add('ws', 'open, hello+resume');
-    ws.send(JSON.stringify({ t: 'hello', token: store.token, resume: { channel: store.channel || undefined } }));
+    ws.send(JSON.stringify({ t: 'hello', token: store.token, resume: { channel: store.channel || undefined }, audio: codecHello() }));
   };
   ws.onmessage = (ev) => {
-    if (typeof ev.data !== 'string') { const sid = new DataView(ev.data).getUint32(0); playPcm(sid, new Int16Array(ev.data.slice(4))); return; }
+    if (typeof ev.data !== 'string') {
+      const sid = new DataView(ev.data).getUint32(0);
+      if (Codec.rx) { const pcm = codecDecode(sid, ev.data.slice(4)); if (pcm && pcm.length) playPcm(sid, pcm); }
+      else playPcm(sid, new Int16Array(ev.data.slice(4)));
+      return;
+    }
     handle(JSON.parse(ev.data));
   };
   ws.onclose = (ev) => {
@@ -657,6 +725,8 @@ function handle(m) {
     case 'auth_failed':
       S.authFailed = true; store.token = ''; showLogin(m.reason === 'revoked' ? '你的帳號已被停用或密碼已重設，請重新登入' : '登入已過期，請重新登入'); break;
     case 'welcome':
+      Codec.rx = !!(m.audio && m.audio.rx === 'opus' && Codec.api); Codec.tx = !!(m.audio && m.audio.tx === 'opus' && Codec.api); codecResetDecoders(); updateCodecStatus();
+      EventLog.add('codec', 'rx=' + (Codec.rx ? 'opus' : 'pcm') + ' tx=' + (Codec.tx ? 'opus' : 'pcm'));
       S.me = m.user; S.myId = m.user.id; S.channels = m.channels; S.dms = m.dms || []; S.online = m.online || []; S.org = m.org || null;
       updateSttHint();
       const roleLabel = { admin: '平台管理員', org_admin: '公司管理員', dispatcher: '調度員' }[m.user.role];
@@ -704,7 +774,8 @@ function handle(m) {
       // 本機保險：伺服器沒收回時，超過上限 2 秒也會自己停
       S.talkTimer = setInterval(() => { if (!S.granted) return; refreshTalkingLabel(); if (Date.now() - S.talkStartedAt > S.maxMs + 2000) { stopTalk('local_max'); toast(`已達單次發話上限 ${Math.round(S.maxMs / 1000)} 秒`); } }, 500);
       btn.classList.remove('pressing'); btn.classList.add('talking'); btn.classList.toggle('vox-talking', S.talkKind === 'vox'); $('#pttText').textContent = talkLabel();
-      for (const p of S.pending) S.ws.send(p.buffer); S.pending = [];
+      S.txOpus = m.codec === 'opus' && !!Codec.api; if (Codec.enc) { Codec.enc.destroy(); Codec.enc = null; }
+      for (const p of S.pending) wsSendAudio(p); S.pending = [];
       if (navigator.vibrate) navigator.vibrate(40);
       if (S.talkKind !== 'vox') cue('permit');
       try { startCaptions(m.conv); } catch (err) { console.warn("captions", err); }
@@ -745,7 +816,7 @@ function handle(m) {
     case 'talk_end': {
       const a = S.activeTalks.get(m.conv); if (a && a.streamId === m.streamId) S.activeTalks.delete(m.conv);
       const endSt = S.liveStreams.get(m.streamId);
-      S.liveStreams.delete(m.streamId);
+      S.liveStreams.delete(m.streamId); codecEndStream(m.streamId);
       // 等對方最後一段聲音播完再「嘟」
       if (m.from !== S.myId && m.lastTalk && m.conv === currentConv()) cue('end', endSt && actx ? endSt.nextTime - actx.currentTime : 0);
       if (m.reason === 'preempted' && m.from !== S.myId) S.log.push({ conv: m.conv, note: `${nameById(m.from)} 被 ${m.byName} 中斷`, ts: Date.now() });
@@ -1151,6 +1222,7 @@ async function loadMyInvites() {
   } catch { el.innerHTML = ''; }
 }
 if ($('#bigText') && window.PttBig) { $('#bigText').checked = PttBig.get(); $('#bigText').addEventListener('change', () => PttBig.set($('#bigText').checked)); }
+if ($('#saveData')) { $('#saveData').checked = store.saveData; updateCodecStatus(); $('#saveData').addEventListener('change', () => { store.saveData = $('#saveData').checked; updateCodecStatus(); toast(store.saveData ? '已開啟省流量，重新連線後生效' : '已改用未壓縮聲音，重新連線後生效'); if (store.saveData) loadCodec().then(() => forceReconnect('codec on')); else forceReconnect('codec off'); }); }
 if ($('#cueTones')) { $('#cueTones').checked = store.cueTones; $('#cueTones').addEventListener('change', () => { store.cueTones = $('#cueTones').checked; if (store.cueTones) cue('permit'); }); }
 if ($('#themeSelect')) {
   $('#themeSelect').value = (window.PttTheme && PttTheme.get()) || 'system';
