@@ -914,3 +914,17 @@ offset 4: pcm s16le ...          —— 與發送端送出的位元組相同
 - 時數：每天 16 小時，31 天最多 496 小時；Render 免費每月 750 小時是整個工作區共用（其他免費服務也算在內），所以不做 24 小時。
 - `/api/health` 不查資料庫，所以 Neon 資料庫閒置時仍會休眠。
 
+## 6. 刷臉／指紋登入（Android 裝置金鑰，2026-11 新增）
+生物辨識只在手機上進行（AndroidX BiometricPrompt + Android Keystore），伺服器收不到任何生物資料。伺服器只管一把長效、可撤銷的隨機「裝置金鑰」。
+
+| 端點 | 說明 |
+|---|---|
+| `POST /api/me/device-keys` `{ name }`（需登入） | 回 `201 { deviceKey: { id, name, createdAt, lastUsed }, deviceToken }`。`deviceToken` 只回傳這一次，伺服器只存 sha256。每人最多 5 把（多的擠掉最舊）；每人每小時最多建立 20 次。 |
+| `GET /api/me/device-keys`（需登入） | 列出自己的裝置（不含金鑰或雜湊）。 |
+| `DELETE /api/me/device-keys/:id`（需登入） | 撤銷一把（App 設定裡「關閉」）。 |
+| `POST /api/login/device` `{ deviceToken }` | 成功回 `{ token, user, org, deviceKeyId }`，與密碼登入相同。失敗 `401 device_key_invalid`。同一 IP 10 分鐘錯 20 次、同一帳號 10 次就 `429`。 |
+| `POST /api/logout` `{ deviceKeyId? }` | 帶 `deviceKeyId` 會一起撤銷；用裝置金鑰換來的登入在登出時也會撤銷那把。 |
+
+自動作廢：改密碼（`/api/me/password`）、管理員重設密碼、停用／刪除帳號、公司被停用、90 天沒使用。
+Android 端：Keystore 的 AES-256-GCM 金鑰設定 `setUserAuthenticationRequired(true)`、`setInvalidatedByBiometricEnrollment(true)`、Android 11+ 只允許 `AUTH_BIOMETRIC_STRONG`；裝置金鑰用它加密後存在 App 私有設定，不存密碼。
+

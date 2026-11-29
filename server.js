@@ -140,16 +140,16 @@ async function seedAdmin() {
     u.role = 'admin'; u.disabled = false; u.orgId = null;
     if (process.env.ADMIN_RESET_PASSWORD === '1' || !A.verifyPassword(pw, u.passHash)) {
       // 以環境變數為準：遺失密碼時只要改 Render 環境變數再重啟即可
-      u.passHash = A.hashPassword(pw); for (const [k, s] of Object.entries(D().sessions)) if (s.userId === u.id) delete D().sessions[k];
+      u.passHash = A.hashPassword(pw); revokeSessions(u.id);
       console.log('[seed] 已依環境變數更新管理員密碼');
     }
   }
 }
 
 // ---------- Session ----------
-async function createSession(u, orgId) {
+async function createSession(u, orgId, extra) {
   const token = A.newToken();
-  D().sessions[A.sha256(token)] = { userId: u.id, orgId: orgId || null, exp: now() + SESSION_DAYS * 864e5, createdAt: now() };
+  D().sessions[A.sha256(token)] = { userId: u.id, orgId: orgId || null, exp: now() + SESSION_DAYS * 864e5, createdAt: now(), ...(extra || {}) };
   await store.save();
   return token;
 }
@@ -164,7 +164,17 @@ function userFromToken(token) {
   if (!orgUsable(org)) return null;
   return u;
 }
-function revokeSessions(userId) { for (const [k, s] of Object.entries(D().sessions)) if (s.userId === userId) delete D().sessions[k]; }
+function revokeSessions(userId) { for (const [k, s] of Object.entries(D().sessions)) if (s.userId === userId) delete D().sessions[k]; revokeDeviceKeys(userId); }
+
+// ---------- 刷臉／指紋登入用的「裝置金鑰」 ----------
+// 手機在本機用生物辨識解鎖 Android Keystore 裡的金鑰，解開這把長效裝置金鑰後換一個新的登入。
+// 伺服器只存雜湊（sha256），收不到任何指紋或臉部資料；改密碼、登出、停用、管理員重設密碼時一律作廢。
+const DEVICE_KEY_IDLE_DAYS = 90;   // 90 天沒用就失效（每次使用往後延）
+const DEVICE_KEY_MAX = 5;          // 每人最多 5 支手機
+function deviceKeys() { if (!D().deviceKeys) D().deviceKeys = {}; return D().deviceKeys; }
+function revokeDeviceKeys(userId, onlyId) { const dk = deviceKeys(); for (const [k, v] of Object.entries(dk)) if (v.userId === userId && (!onlyId || v.id === onlyId)) delete dk[k]; }
+function publicDeviceKey(v) { return { id: v.id, name: v.name, createdAt: v.createdAt, lastUsed: v.lastUsed || null }; }
+setInterval(() => { let ch = false; const dk = deviceKeys(); for (const [k, v] of Object.entries(dk)) if (v.exp < now()) { delete dk[k]; ch = true; } if (ch) store.save().catch(() => {}); }, 3600e3).unref();
 setInterval(() => { let ch = false; for (const [k, s] of Object.entries(D().sessions)) if (s.exp < now()) { delete D().sessions[k]; ch = true; } if (ch) store.save().catch(() => {}); }, 3600e3);
 
 // ---------- 線上狀態（只在記憶體）----------
@@ -507,7 +517,7 @@ function readBody(req, max = 20000) {
 function bearer(req) { const h = req.headers.authorization || ''; return h.startsWith('Bearer ') ? h.slice(7) : ''; }
 // 登入防暴力破解：同一 IP+帳號 10 次、同一帳號（不分 IP）30 次、同一 IP（不分帳號）100 次失敗，就鎖 10–15 分鐘
 const loginFails = new Map(); // key -> {n, until}
-const LOGIN_LIMITS = [[/^ipu:/, 10, 10 * 60e3], [/^usr:/, 30, 15 * 60e3], [/^ip:/, 100, 15 * 60e3], [/^pw:/, 10, 10 * 60e3], [/^reg:/, 20, 60 * 60e3]];
+const LOGIN_LIMITS = [[/^dev:/, 20, 10 * 60e3], [/^devu:/, 10, 10 * 60e3], [/^ipu:/, 10, 10 * 60e3], [/^usr:/, 30, 15 * 60e3], [/^ip:/, 100, 15 * 60e3], [/^pw:/, 10, 10 * 60e3], [/^reg:/, 20, 60 * 60e3]];
 function limitOf(k) { for (const [re, n, ms] of LOGIN_LIMITS) if (re.test(k)) return [n, ms]; return [10, 10 * 60e3]; }
 function loginKeys(key) {
   if (typeof key !== 'string' || !key.includes('|')) return [key];
@@ -671,6 +681,27 @@ async function api(req, res, p, url) {
     return json(res, 200, { ok: true, storage: store.kind, maxTalkMs: MAX_TALK_MS, talkCooldownMs: TALK_COOLDOWN_MS, talkModes: TALK_MODES, storesAudio: false, serverStt: false, photoRetentionDays: PHOTO_RETENTION_MS / 864e5, photoQuotaBytes: PHOTO_QUOTA_BYTES, reportsRetentionDays: 90, callLogRetentionDays: CALLLOG_RETENTION_MS / 864e5, audioCodecs: Opus ? ['opus', 'pcm'] : ['pcm'], keepAlive: keepAliveInfo(), apns: Apns.enabled() });
   }
   if (await extra.publicApi(req, res, p, method)) return;
+  if (p === '/api/login/device' && method === 'POST') {
+    // 刷臉／指紋登入：手機用生物辨識解開本機保存的裝置金鑰後送來；同一 IP 10 分鐘最多錯 20 次
+    const b = await readBody(req); if (!b) return json(res, 400, { error: 'bad_request' });
+    const ipKey = 'dev:' + clientIp(req);
+    if (rateLimited(ipKey)) return json(res, 429, { error: 'too_many_attempts', message: '嘗試次數過多，請 10 分鐘後再試' });
+    const raw = typeof b.deviceToken === 'string' && b.deviceToken.length >= 32 && b.deviceToken.length <= 200 ? b.deviceToken : '';
+    const h = raw ? A.sha256(raw) : '';
+    const dk = raw ? deviceKeys()[h] : null;
+    const bad = () => { noteFail(ipKey); return json(res, 401, { error: 'device_key_invalid', message: '刷臉／指紋登入已失效，請用密碼登入後再重新開啟' }); };
+    if (!dk || dk.exp < now()) { if (dk) { delete deviceKeys()[h]; await store.save(); } return bad(); }
+    const userKey = 'devu:' + dk.userId;
+    if (rateLimited(userKey)) return json(res, 429, { error: 'too_many_attempts', message: '嘗試次數過多，請 10 分鐘後再試' });
+    const u = userById(dk.userId);
+    if (!u || u.disabled) { delete deviceKeys()[h]; await store.save(); noteFail(userKey); return bad(); }
+    if (u.role !== 'admin') { const org = orgById(u.orgId); if (!orgUsable(org)) return json(res, 403, { error: 'org_inactive', message: '公司已停用或方案到期' }); }
+    dk.lastUsed = now(); dk.exp = now() + DEVICE_KEY_IDLE_DAYS * 864e5;
+    const scopeOrgId = u.role === 'admin' ? (dk.orgId || null) : u.orgId;
+    const token = await createSession(u, scopeOrgId, { deviceKeyId: dk.id });
+    const bound = u.role === 'admin' ? bindUser(u, scopeOrgId) : u;
+    return json(res, 200, { token, user: publicUser(bound), org: publicOrgFor(bound), deviceKeyId: dk.id });
+  }
   if (p === '/api/login' && method === 'POST') {
     const b = await readBody(req); if (!b) return json(res, 400, { error: 'bad_request' });
     const ip = clientIp(req);
@@ -708,7 +739,34 @@ async function api(req, res, p, url) {
   }
   const me = userFromToken(bearer(req));
   if (!me) return json(res, 401, { error: 'unauthorized', message: '請先登入' });
-  if (p === '/api/logout' && method === 'POST') { delete D().sessions[A.sha256(bearer(req))]; await store.save(); return json(res, 200, { ok: true }); }
+  if (p === '/api/logout' && method === 'POST') {
+    // 登出：這次登入失效；若帶 deviceKeyId（或這次登入本來就是刷臉／指紋），那支手機的裝置金鑰也作廢
+    const b = await readBody(req) || {};
+    const sk = A.sha256(bearer(req)); const sess = D().sessions[sk];
+    delete D().sessions[sk];
+    if (typeof b.deviceKeyId === 'string' && b.deviceKeyId) revokeDeviceKeys(me.id, b.deviceKeyId);
+    if (sess && sess.deviceKeyId) revokeDeviceKeys(me.id, sess.deviceKeyId);
+    await store.save(); return json(res, 200, { ok: true });
+  }
+  if (p === '/api/me/device-keys' && method === 'GET') {
+    return json(res, 200, { deviceKeys: Object.values(deviceKeys()).filter(v => v.userId === me.id && v.exp > now()).map(publicDeviceKey) });
+  }
+  if (p === '/api/me/device-keys' && method === 'POST') {
+    // 開啟刷臉／指紋登入：產生一把隨機裝置金鑰，只回傳一次；伺服器只存雜湊
+    const b = await readBody(req) || {};
+    const devKey = 'devc:' + me.id;
+    const cnt = loginFails.get(devKey); if (cnt && cnt.n >= 20 && cnt.until > now()) return json(res, 429, { error: 'too_many_attempts', message: '操作太頻繁，請稍後再試' });
+    { const r = cnt && cnt.until > now() ? cnt : { n: 0, until: now() + 60 * 60e3 }; r.n++; loginFails.set(devKey, r); } // 每小時最多建立 20 次
+    const mine = Object.entries(deviceKeys()).filter(([, v]) => v.userId === me.id).sort((a, b2) => a[1].createdAt - b2[1].createdAt);
+    while (mine.length >= DEVICE_KEY_MAX) { const [k] = mine.shift(); delete deviceKeys()[k]; }
+    const token = A.newToken();
+    const v = { id: 'dk' + uid(10), userId: me.id, orgId: me.role === 'admin' ? (me.orgScope || null) : (me.orgId || null), name: cleanName(String(b.name || 'Android 手機')).slice(0, 60) || 'Android 手機', createdAt: now(), lastUsed: null, exp: now() + DEVICE_KEY_IDLE_DAYS * 864e5 };
+    deviceKeys()[A.sha256(token)] = v;
+    await store.save();
+    return json(res, 201, { deviceKey: publicDeviceKey(v), deviceToken: token });
+  }
+  { const m = /^\/api\/me\/device-keys\/([A-Za-z0-9]{3,40})$/.exec(p);
+    if (m && method === 'DELETE') { revokeDeviceKeys(me.id, m[1]); await store.save(); return json(res, 200, { ok: true }); } }
   if (p === '/api/me') return json(res, 200, { user: publicUser(me), channels: channelsFor(me), org: publicOrgFor(me) });
   if (await extra.userApi(req, res, p, method, me, url)) return;
   if (p === '/api/me/password' && method === 'POST') {
@@ -722,7 +780,8 @@ async function api(req, res, p, url) {
     // 改密碼後，其他裝置上的登入一律失效（只保留現在這個）
     const curKey = A.sha256(bearer(req));
     for (const [k, s] of Object.entries(D().sessions)) if (s.userId === raw.id && k !== curKey) delete D().sessions[k];
-    await store.save(); return json(res, 200, { ok: true });
+    revokeDeviceKeys(raw.id); // 刷臉／指紋登入也全部作廢，要用新密碼登入後重新開啟
+    await store.save(); return json(res, 200, { ok: true, deviceKeysRevoked: true });
   }
   if (p === '/api/billing/checkout' && method === 'POST') {
     const b = await readBody(req) || {};

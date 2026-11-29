@@ -754,6 +754,62 @@ function walk(d) { let out = []; if (!fs.existsSync(d)) return out; for (const f
       F1.ws.close(); F2.ws.close();
     }
 
+    // ===== 刷臉／指紋登入（Android 裝置金鑰） =====
+    {
+      const d1 = await mk('d1', '指紋甲', 'D1-pass-123');
+      const dl = (tok, ip) => fetch(BASE + '/api/login/device', { method: 'POST', headers: { 'Content-Type': 'application/json', ...(ip ? { 'X-Forwarded-For': ip } : {}) }, body: JSON.stringify({ deviceToken: tok }) }).then(async r => ({ status: r.status, body: await r.json().catch(() => null) }));
+      const newKey = async (tok, name = '測試手機') => (await http('POST', '/api/me/device-keys', { name }, tok)).body;
+      let t1 = await login(d1.username, d1.password);
+      const k1 = await newKey(t1);
+      ok('開啟刷臉／指紋登入：伺服器發一把裝置金鑰（只回傳一次）', k1 && typeof k1.deviceToken === 'string' && k1.deviceToken.length >= 40 && /^dk/.test(k1.deviceKey.id), k1 && k1.deviceKey && k1.deviceKey.name);
+      const lst = await http('GET', '/api/me/device-keys', null, t1);
+      ok('裝置清單不會再顯示金鑰本身或雜湊', lst.body.deviceKeys.length === 1 && !JSON.stringify(lst.body).includes(k1.deviceToken) && Object.keys(lst.body.deviceKeys[0]).sort().join() === 'createdAt,id,lastUsed,name');
+      const r1 = await dl(k1.deviceToken);
+      const meR = await http('GET', '/api/me', null, r1.body && r1.body.token);
+      ok('用裝置金鑰換到新的登入（等同密碼登入）', r1.status === 200 && meR.status === 200 && meR.body.user.id === d1.id && r1.body.deviceKeyId === k1.deviceKey.id);
+      const rBad = await dl('x'.repeat(43), '10.77.1.1'), rShort = await dl('abc', '10.77.1.1');
+      ok('錯的或格式不對的裝置金鑰登入失敗', rBad.status === 401 && rBad.body.error === 'device_key_invalid' && rShort.status === 401);
+      await http('DELETE', '/api/me/device-keys/' + k1.deviceKey.id, null, t1);
+      ok('設定裡關掉後，舊的裝置金鑰立刻失效', (await dl(k1.deviceToken)).status === 401);
+      const k2 = await newKey(t1);
+      await http('POST', '/api/logout', { deviceKeyId: k2.deviceKey.id }, t1);
+      ok('登出（帶裝置金鑰編號）後，裝置金鑰和登入都失效', (await dl(k2.deviceToken)).status === 401 && (await http('GET', '/api/me', null, t1)).status === 401);
+      t1 = await login(d1.username, d1.password);
+      const k3 = await newKey(t1);
+      const s3 = (await dl(k3.deviceToken)).body.token;
+      await http('POST', '/api/logout', {}, s3);
+      ok('用刷臉／指紋登入的那次登出，也會把那把裝置金鑰作廢', (await dl(k3.deviceToken)).status === 401);
+      const k4 = await newKey(t1);
+      const chg = await http('POST', '/api/me/password', { oldPassword: d1.password, newPassword: 'D1-new-pass-456' }, t1);
+      d1.password = 'D1-new-pass-456';
+      ok('改密碼後所有裝置金鑰作廢', chg.status === 200 && chg.body.deviceKeysRevoked === true && (await dl(k4.deviceToken)).status === 401);
+      const k5 = await newKey(t1);
+      await http('PATCH', '/api/admin/users/' + d1.id, { disabled: true }, adminTok);
+      const rDis = await dl(k5.deviceToken);
+      await http('PATCH', '/api/admin/users/' + d1.id, { disabled: false }, adminTok);
+      ok('帳號被停用時裝置金鑰作廢（重新啟用也不會復活）', rDis.status === 401 && (await dl(k5.deviceToken)).status === 401);
+      t1 = await login(d1.username, d1.password);
+      const k6 = await newKey(t1);
+      await http('PATCH', '/api/admin/users/' + d1.id, { password: 'D1-admin-reset-789' }, adminTok);
+      d1.password = 'D1-admin-reset-789';
+      ok('管理員重設密碼時裝置金鑰作廢', (await dl(k6.deviceToken)).status === 401);
+      t1 = await login(d1.username, d1.password);
+      const many = []; for (let i = 0; i < 6; i++) many.push(await newKey(t1, '手機' + i));
+      const lst2 = await http('GET', '/api/me/device-keys', null, t1);
+      ok('每人最多 5 支手機，第 6 支會擠掉最舊的', lst2.body.deviceKeys.length === 5 && (await dl(many[0].deviceToken)).status === 401 && (await dl(many[5].deviceToken)).status === 200);
+      let last = 0; const ip = `10.78.${Math.floor(Math.random() * 200)}.9`;
+      for (let i = 0; i < 21; i++) last = (await dl('y'.repeat(40) + i, ip)).status;
+      const blockedGood = (await dl(many[5].deviceToken, ip)).status;
+      ok('同一網路位址亂猜裝置金鑰 20 次後被鎖（連正確的也先擋）', last === 429 && blockedGood === 429, `${last}/${blockedGood}`);
+      let lastC = 0; for (let i = 0; i < 10; i++) lastC = (await http('POST', '/api/me/device-keys', { name: 'x' }, t1)).status;
+      ok('建立裝置金鑰有次數限制（每小時 20 次）', lastC === 429, 'last=' + lastC);
+      if (DATA_DIR) {
+        await sleep(300);
+        const txt = fs.readFileSync(path.join(DATA_DIR, 'db.json'), 'utf8');
+        ok('伺服器資料裡只存裝置金鑰的雜湊，沒有原文', !txt.includes(many[5].deviceToken) && txt.includes('"deviceKeys"'));
+      }
+    }
+
     // ===== 語音壓縮（Opus）與新舊版相容 =====
     {
       const G = require('../public/opus-codec');
