@@ -909,7 +909,8 @@ offset 4: pcm s16le ...          —— 與發送端送出的位元組相同
 
 ## 5. 伺服器保持清醒（Render 免費方案）
 - `lib/keepalive.js`：台灣時間 `KEEPALIVE_HOURS`（預設 `4-20`）內，每 `KEEPALIVE_INTERVAL_MIN`（預設 10）分鐘從 `PUBLIC_URL` 戳自己的 `/api/health`。`KEEPALIVE=off` 關閉。
-- `.github/workflows/keepalive.yml`：GitHub Actions 同時段每 10 分鐘戳一次（清晨第一次叫醒與備援）。
+- `.github/workflows/keepalive.yml`：GitHub Actions 在台灣 01:00–05:59（UTC 17:00–21:59）每 10 分鐘戳一次（第一次叫醒與備援）。
+- 正式站目前 `KEEPALIVE_HOURS=1-6`：每天 5 小時，31 天最多 155 小時。
 - 時數：每天 16 小時，31 天最多 496 小時；Render 免費每月 750 小時是整個工作區共用（其他免費服務也算在內），所以不做 24 小時。
 - `/api/health` 不查資料庫，所以 Neon 資料庫閒置時仍會休眠。
 
