@@ -5,7 +5,7 @@
 const $ = (s) => document.querySelector(s);
 const SR = 16000;
 const store = {
-  get token() { return localStorage.getItem('ptt_token') || ''; }, set token(v) { v ? localStorage.setItem('ptt_token', v) : localStorage.removeItem('ptt_token'); },
+  get token() { return GeeloToken.get(); }, set token(v) { GeeloToken.set(v); }, // 加密保存，見 tokenstore.js
   get channel() { return localStorage.getItem('ptt_channel') || ''; }, set channel(v) { localStorage.setItem('ptt_channel', v || ''); },
   get shareLoc() { return localStorage.getItem('ptt_share_loc') === '1'; }, set shareLoc(v) { localStorage.setItem('ptt_share_loc', v ? '1' : '0'); },
   get org() { return localStorage.getItem('ptt_org') || ''; }, set org(v) { v ? localStorage.setItem('ptt_org', v) : localStorage.removeItem('ptt_org'); },
@@ -252,7 +252,12 @@ function encodeFlush() {
   return p.length ? window.GeeloOpus.frame(p).buffer : null;
 }
 function wsSendAudio(pkt) { const b = encodeOut(pkt); if (b && S.ws && S.ws.readyState === 1) S.ws.send(b); }
-loadCodec();
+// 語音壓縮程式（約 160KB）不在開網頁時就下載：登入連線時才載入；已登入的人等頁面載完、手機空閒時先預載
+function prefetchCodec() {
+  const pre = () => { if (store.token) loadCodec(); };
+  if ('requestIdleCallback' in window) requestIdleCallback(pre, { timeout: 3000 }); else setTimeout(pre, 1500);
+}
+if (document.readyState === 'complete') prefetchCodec(); else window.addEventListener('load', prefetchCodec);
 
 // ---------- 錄音 ----------
 let mic = null, micNode = null, micSrc = null, micStopTimer = null, ds = null;
@@ -589,7 +594,7 @@ let map = null; const markers = new Map();
 function ensureMap() {
   if (map || !window.L) return;
   map = L.map('map', { zoomControl: true }).setView([23.7, 121], 7);
-  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> 貢獻者' }).addTo(map);
+  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, referrerPolicy: 'strict-origin', attribution: '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> 貢獻者' }).addTo(map);
 }
 function ago(ts) { const s = Math.round((Date.now() - ts) / 1000); return s < 60 ? `${s} 秒前` : s < 3600 ? `${Math.round(s / 60)} 分鐘前` : fmtTime(ts); }
 function locLine(l) { return `${esc(l.name)}${l.id === S.myId ? '（你）' : ''} · 電量 ${l.battery == null ? '不明' : l.battery + '%' + (l.charging ? '⚡' : '')} · ${l.online ? '在線' : '離線'} · ${ago(l.ts)}`; }
@@ -654,6 +659,7 @@ function releaseTalkOnDisconnect() {
 function connect() {
   clearTimeout(connect.timer);
   if (!store.token) return showLogin();
+  loadCodec(); // 和連線同時開始下載壓縮程式
   if (S.ws && (S.ws.readyState === 0 || S.ws.readyState === 1)) return;
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
   const ws = new WebSocket(`${proto}://${location.host}/ws`);
@@ -682,6 +688,8 @@ function connect() {
     S.activeTalks.clear(); updateTalkStatus();
     EventLog.add('ws', 'close code=' + ev.code);
     if (ev.code === 4001 || ev.code === 4003 || S.authFailed) { S.authFailed = false; setConn('off', '請重新登入'); return; }
+    // 同一帳號同時太多連線，伺服器關掉了這條：不要馬上重連（不然會和其他裝置互踢），一分鐘後再試
+    if (ev.code === 4009) { setConn('off', '這個帳號在太多地方同時登入，這個畫面先暫停，1 分鐘後再連'); connect.timer = setTimeout(connect, 60000); return; }
     const d = retryDelay();
     setConn('off', `已斷線，${Math.round(d / 1000)} 秒後重連`);
     connect.timer = setTimeout(connect, d);
@@ -974,21 +982,46 @@ async function photoSrc(id) {
   photoUrlCache.set(id, url);
   return url;
 }
+// 聊天清單：只在換對話或清單被重設時整個重畫；之後新訊息只「加在最後面」，
+// 而且只有原本就看著最底下時才自動捲到底（往上翻舊訊息時不會被拉走）
+const ChatView = { conv: null, ids: [] };
+function chatItemHtml(m) {
+  const mine = m.from === S.myId;
+  const who = `<div class="meta">${esc(mine ? '我' : m.fromName)} · ${fmtTime(m.ts)}</div>`;
+  if (m.kind === 'photo') return `<li class="${mine ? 'mine' : ''}" data-mid="${esc(m.id)}">${who}<img data-photo="${esc(m.photoId)}" alt="照片"></li>`;
+  if (m.kind === 'caption') return `<li class="${mine ? 'mine' : ''} caption" data-mid="${esc(m.id)}">${who}<div class="body"><span class="badge">字幕</span>${esc(m.text)}</div></li>`;
+  return `<li class="${mine ? 'mine' : ''}" data-mid="${esc(m.id)}">${who}<div class="body">${esc(m.text)}</div></li>`;
+}
+function loadChatPhotos(root) {
+  root.querySelectorAll('img[data-photo]:not([data-loaded])').forEach(img => {
+    img.dataset.loaded = '1';
+    photoSrc(img.dataset.photo).then(src => { if (src) img.src = src; });
+  });
+}
 function renderChat() {
   const el = $('#chatList'); if (!el) return;
   const conv = currentConv();
-  if (!conv) { el.innerHTML = '<li class="muted">請先選擇頻道或私人對講</li>'; return; }
-  el.innerHTML = S.chat.map(m => {
-    const mine = m.from === S.myId;
-    const who = `<div class="meta">${esc(mine ? '我' : m.fromName)} · ${fmtTime(m.ts)}</div>`;
-    if (m.kind === 'photo') return `<li class="${mine ? 'mine' : ''}" data-mid="${esc(m.id)}">${who}<img data-photo="${esc(m.photoId)}" alt="照片"></li>`;
-    if (m.kind === 'caption') return `<li class="${mine ? 'mine' : ''} caption" data-mid="${esc(m.id)}">${who}<div class="body"><span class="badge">字幕</span>${esc(m.text)}</div></li>`;
-    return `<li class="${mine ? 'mine' : ''}" data-mid="${esc(m.id)}">${who}<div class="body">${esc(m.text)}</div></li>`;
-  }).join('') || '<li class="muted">還沒有文字或照片。語音不會出現在這裡。</li>';
-  el.querySelectorAll('img[data-photo]').forEach(img => {
-    photoSrc(img.dataset.photo).then(src => { if (src) img.src = src; });
-  });
-  el.scrollTop = el.scrollHeight;
+  if (!conv) { el.innerHTML = '<li class="muted">請先選擇頻道或私人對講</li>'; ChatView.conv = null; ChatView.ids = []; return; }
+  const ids = S.chat.map(m => m.id);
+  const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 60;
+  const prefixSame = ChatView.conv === conv && ChatView.ids.length > 0 && ChatView.ids.length <= ids.length && ChatView.ids.every((id, i) => ids[i] === id);
+  if (prefixSame) {
+    const added = S.chat.slice(ChatView.ids.length);
+    if (!added.length) return;
+    const tmp = document.createElement('ul'); tmp.innerHTML = added.map(chatItemHtml).join('');
+    const frag = document.createDocumentFragment(); while (tmp.firstChild) frag.appendChild(tmp.firstChild);
+    el.appendChild(frag);
+    loadChatPhotos(el);
+    ChatView.ids = ids;
+    const lastMine = added.some(m => m.from === S.myId);
+    if (atBottom || lastMine) el.scrollTop = el.scrollHeight;
+    return;
+  }
+  const switched = ChatView.conv !== conv;
+  el.innerHTML = S.chat.map(chatItemHtml).join('') || '<li class="muted">還沒有文字或照片。語音不會出現在這裡。</li>';
+  loadChatPhotos(el);
+  ChatView.conv = conv; ChatView.ids = ids;
+  if (switched || atBottom) el.scrollTop = el.scrollHeight;
 }
 async function compressImage(file) {
   const bmp = await createImageBitmap(file);
@@ -1079,7 +1112,7 @@ $('#chatPhoto').addEventListener('change', (e) => {
 $('#chatList').addEventListener('click', (e) => { if (e.target.tagName === 'IMG' && e.target.src) window.open(e.target.src, '_blank'); });
 $('#logout').addEventListener('click', async () => {
   try { await fetch('/api/logout', { method: 'POST', headers: { Authorization: 'Bearer ' + store.token } }); } catch {}
-  store.token = ''; stopLoc(); location.reload();
+  stopLoc(); GeeloToken.clear().finally(() => location.reload());
 });
 
 function showLogin(msg) {
@@ -1187,9 +1220,21 @@ async function downloadCallsCsv() {
   const blob = await r.blob();
   const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'geelo-calls.csv'; a.click();
 }
+// 邀請碼改用 POST 傳送，不放在網址裡（避免出現在伺服器、CDN 的紀錄）
+async function inviteQrUrl(code) {
+  try {
+    const r = await fetch('/api/invites/qr', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code }) });
+    return r.ok ? URL.createObjectURL(await r.blob()) : '';
+  } catch { return ''; }
+}
 function parseInviteCode(raw) {
   const s = String(raw || '').trim();
-  try { const u = new URL(s, location.origin); const c = u.searchParams.get('code'); if (c) return c; } catch {}
+  try {
+    const u = new URL(s, location.origin);
+    const h = new URLSearchParams(u.hash.replace(/^#/, '')).get('code'); // 新格式 /join#code=…
+    const c = h || u.searchParams.get('code');                           // 舊格式 /join?code=…
+    if (c && /^[A-Za-z0-9_-]{8,24}$/.test(c)) return c;
+  } catch {}
   if (/^[A-Za-z0-9_-]{8,24}$/.test(s)) return s;
   return '';
 }
@@ -1214,7 +1259,7 @@ async function loadMyInvites() {
     const r = await fetch('/api/invites', { headers: authHeaders() });
     const j = await r.json().catch(() => ({}));
     el.innerHTML = (j.invites || []).map(i => {
-      const st = i.revoked ? '已撤銷' : (i.expiresAt && i.expiresAt < Date.now() ? '已過期' : '有效');
+      const st = i.revoked ? '已撤銷' : (i.expiresAt && i.expiresAt < Date.now() ? '已過期' : (i.maxUses && (i.uses || 0) >= i.maxUses ? '已用完' : '有效'));
       return `<div class="call-item" data-inv="${esc(i.code)}"><div>${esc(i.channelName)} · ${i.kind === 'register' ? '邀請註冊' : '加入頻道'} · ${st} · ${i.uses || 0}${i.maxUses ? '/' + i.maxUses : ''} 次</div>
         <div class="muted small"><a class="link" href="${esc(i.url)}" target="_blank" rel="noopener">${esc(i.url)}</a></div>
         ${i.revoked ? '' : '<button type="button" data-revoke="' + esc(i.code) + '">撤銷</button>'}</div>`;
@@ -1235,7 +1280,7 @@ if ($('#inviteAccept')) $('#inviteAccept').addEventListener('click', async () =>
   const err = $('#inviteJoinErr'); err.textContent = '';
   if (!code) { err.textContent = '請輸入有效的邀請碼或連結'; return; }
   try {
-    const r = await fetch('/api/invites/' + encodeURIComponent(code) + '/accept', { method: 'POST', headers: { ...authHeaders(), 'Content-Type': 'application/json' }, body: '{}' });
+    const r = await fetch('/api/invites/accept', { method: 'POST', headers: { ...authHeaders(), 'Content-Type': 'application/json' }, body: JSON.stringify({ code }) });
     const j = await r.json().catch(() => ({}));
     if (!r.ok) { err.textContent = j.message || '無法加入'; return; }
     toast('已加入 ' + ((j.channel && j.channel.name) || '頻道'));
@@ -1257,13 +1302,13 @@ if ($('#inviteCreate')) $('#inviteCreate').addEventListener('click', async () =>
     const inv = j.invite;
     $('#inviteResult').classList.remove('hidden');
     $('#inviteUrl').textContent = inv.url; $('#inviteUrl').href = inv.url;
-    $('#inviteQr').src = '/api/invites/' + encodeURIComponent(inv.code) + '/qr';
+    inviteQrUrl(inv.code).then(u => { if (u) $('#inviteQr').src = u; });
     loadMyInvites();
   } catch { toast('無法連線到伺服器'); }
 });
 if ($('#inviteMine')) $('#inviteMine').addEventListener('click', async (e) => {
   const b = e.target.closest('button[data-revoke]'); if (!b) return;
   if (!confirm('確定撤銷此邀請？')) return;
-  await fetch('/api/invites/' + encodeURIComponent(b.dataset.revoke) + '/revoke', { method: 'POST', headers: { ...authHeaders(), 'Content-Type': 'application/json' }, body: '{}' });
+  await fetch('/api/invites/revoke', { method: 'POST', headers: { ...authHeaders(), 'Content-Type': 'application/json' }, body: JSON.stringify({ code: b.dataset.revoke }) });
   loadMyInvites();
 });

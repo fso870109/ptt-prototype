@@ -1,6 +1,7 @@
 'use strict';
+const AUDIT_PATH = '/api/platform/audit';
 const $ = (s) => document.querySelector(s);
-let token = localStorage.getItem('ptt_token') || '';
+let token = GeeloToken.get();
 let me = null, orgs = [], plans = {};
 function esc(s) { return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
 function toast(t) { const el = $('#toast'); el.textContent = t; el.classList.remove('hidden'); clearTimeout(toast.t); toast.t = setTimeout(() => el.classList.add('hidden'), 3500); }
@@ -26,7 +27,7 @@ async function refresh() {
   const d = await api('GET', '/api/platform/orgs');
   orgs = d.orgs; plans = d.plans;
   renderPlans(); renderOrgs();
-  loadReports();
+  loadReports(); loadAudit();
 }
 function renderPlans() {
   $('#planBox').innerHTML = Object.values(plans).map(p => `<div class="ch-card"><strong>${esc(p.label)}</strong>（${esc(p.id)}）
@@ -59,9 +60,9 @@ $('#loginForm').addEventListener('submit', async (e) => {
   const r = await fetch('/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: $('#username').value.trim(), password: $('#password').value, org }) });
   const j = await r.json().catch(() => ({}));
   if (!r.ok) { $('#loginErr').textContent = j.message || '登入失敗'; return; }
-  token = j.token; localStorage.setItem('ptt_token', token); $('#password').value = ''; boot();
+  token = j.token; GeeloToken.set(token); $('#password').value = ''; boot();
 });
-$('#logout').addEventListener('click', async () => { try { await api('POST', '/api/logout'); } catch {} localStorage.removeItem('ptt_token'); token = ''; location.reload(); });
+$('#logout').addEventListener('click', async () => { try { await api('POST', '/api/logout'); } catch {} await GeeloToken.clear(); token = ''; location.reload(); });
 $('#newOrg').addEventListener('submit', async (e) => {
   e.preventDefault();
   const j = await api('POST', '/api/platform/orgs', {
@@ -135,3 +136,22 @@ if ($('#rptList')) $('#rptList').addEventListener('click', async (e) => {
   await api('PATCH', '/api/platform/reports/' + id, { status: b.dataset.rpt });
   toast('已更新回報狀態'); loadReports();
 });
+
+// ---------- 操作紀錄（稽核）----------
+const AUDIT_LABEL = (a) => {
+  const map = { create: '新增', update: '修改', delete: '刪除', action: '操作', revoke: '撤銷', 'reset-password': '重設密碼', password: '改密碼', kick: '踢下線' };
+  const parts = String(a || '').split('.');
+  const what = { users: '帳號', channels: '頻道', invites: '邀請', members: '頻道成員', reports: '問題回報', org: '公司', invite: '邀請', account: '帳號', plans: '方案', orgs: '公司' };
+  const v = parts.slice(2).map(x => map[x] || x).join(' ');
+  if (parts[0] === 'account') return parts[1] === 'self_delete' ? '自行刪除帳號' : '變更自己的密碼';
+  if (parts[0] === 'invite') return parts[1] === 'create' ? '建立邀請' : '撤銷邀請';
+  return (what[parts[1]] || parts[1] || '') + (v ? ' · ' + v : '');
+};
+async function loadAudit() {
+  const el = $('#auditList'); if (!el) return;
+  try {
+    const j = await api('GET', AUDIT_PATH + '?limit=200');
+    el.innerHTML = (j.audit || []).map(x => `<div class="rpt-item"><div><b>${esc(AUDIT_LABEL(x.action))}</b> · ${esc(x.actorName || x.actorId || '')}${x.target ? ' · 對象 ' + esc(x.target) : ''}</div><p class="muted small">${new Date(x.ts).toLocaleString('zh-TW', { hour12: false })}${x.orgId && AUDIT_PATH.includes('platform') ? ' · 公司 ' + esc(x.orgId) : ''} · <code>${esc(x.action)}</code></p></div>`).join('') || '<p class="muted">目前沒有紀錄</p>';
+  } catch { el.innerHTML = '<p class="muted">無法載入操作紀錄</p>'; }
+}
+if ($('#auditRefresh')) $('#auditRefresh').addEventListener('click', loadAudit);

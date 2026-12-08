@@ -1,0 +1,85 @@
+# 每次推送／PR 自動檢查：套件漏洞（npm audit）＋ 單元測試 ＋ 端對端測試（本機暫時伺服器，不碰正式站）
+# 測試用的管理員帳密與測試密語都在這次執行中隨機產生，不使用任何正式密碼。
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request: {}
+  workflow_dispatch: {}
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: npm audit（正式環境用的套件，高風險以上就失敗）
+        run: npm audit --omit=dev --audit-level=high
+      - name: 單元測試
+        run: node test/security-unit.js && node test/sanitize-test.js && node test/media-unit.js
+      - name: 端對端測試（本機暫時伺服器）
+        run: |
+          export ADMIN_USERNAME=admin
+          export ADMIN_PASSWORD="ci-$(openssl rand -hex 16)"
+          export GEELO_TEST_SECRET="$(openssl rand -hex 24)"
+          echo "::add-mask::$ADMIN_PASSWORD"; echo "::add-mask::$GEELO_TEST_SECRET"
+          D=$(mktemp -d)
+          PORT=8800 DATA_DIR=$D TEST_IP_SECRET=$GEELO_TEST_SECRET node server.js > server.log 2>&1 &
+          for i in $(seq 1 60); do curl -sf http://127.0.0.1:8800/api/health >/dev/null && break; sleep 0.5; done
+          node test/e2e.js http://127.0.0.1:8800 --data-dir=$D
+          node test/hardening-e2e.js http://127.0.0.1:8800
+      - name: 伺服器紀錄（失敗時看）
+        if: failure()
+        run: tail -n 100 server.log || true
+
+  # 同一套測試改用 Postgres（和正式站的 Neon 一樣是 PostgreSQL 17）
+  test-postgres:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: geelo
+          POSTGRES_PASSWORD: geelo-ci-only
+          POSTGRES_DB: geelo_ci
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U geelo" --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      DATABASE_URL: postgres://geelo:geelo-ci-only@127.0.0.1:5432/geelo_ci
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: 文字保留／照片額度（Postgres）
+        run: node test/media-unit.js
+      - name: 端對端測試（Postgres）
+        run: |
+          export ADMIN_USERNAME=admin
+          export ADMIN_PASSWORD="ci-$(openssl rand -hex 16)"
+          export GEELO_TEST_SECRET="$(openssl rand -hex 24)"
+          echo "::add-mask::$ADMIN_PASSWORD"; echo "::add-mask::$GEELO_TEST_SECRET"
+          PORT=8800 TEST_IP_SECRET=$GEELO_TEST_SECRET node server.js > server.log 2>&1 &
+          for i in $(seq 1 60); do curl -sf http://127.0.0.1:8800/api/health >/dev/null && break; sleep 0.5; done
+          node test/e2e.js http://127.0.0.1:8800
+          node test/hardening-e2e.js http://127.0.0.1:8800
+      - name: 伺服器紀錄（失敗時看）
+        if: failure()
+        run: tail -n 100 server.log || true

@@ -17,7 +17,7 @@
       const del = await fetch('/api/me/delete', { method:'POST', headers:{'Content-Type':'application/json', Authorization:'Bearer '+lj.token}, body: JSON.stringify({ password }) });
       const dj = await del.json().catch(() => ({}));
       if (!del.ok) { err.textContent = dj.message || '刪除失敗'; return; }
-      try { localStorage.removeItem('ptt_token'); } catch {}
+      try { GeeloToken.clear(); localStorage.removeItem('ptt_token'); } catch {}
       ok.classList.remove('hidden');
       document.getElementById('password').value = '';
     } catch { err.textContent = '無法連線到伺服器'; }

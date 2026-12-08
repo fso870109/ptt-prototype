@@ -77,8 +77,8 @@
       <form id="newInvite" class="grid-form">
         <select id="invChannel" required></select>
         <select id="invKind"><option value="join">加入頻道</option><option value="register">邀請註冊</option></select>
-        <input id="invHours" type="number" min="0" placeholder="有效時數（空白不限）">
-        <input id="invUses" type="number" min="0" placeholder="次數上限（空白不限）">
+        <input id="invHours" type="number" min="0" placeholder="有效時數（空白＝7 天，最多 720）">
+        <input id="invUses" type="number" min="0" placeholder="次數上限（空白＝10 次）">
         <button class="primary" type="submit">產生邀請</button>
       </form>
       <div id="invList"></div>
@@ -92,10 +92,16 @@
       </div>
       <div id="rptList"></div>
     </section>
+    <section class="card">
+      <h2>操作紀錄</h2>
+      <p class="muted small">誰在什麼時間做了哪些管理動作（新增或刪除帳號、改權限、重設密碼、邀請等）。不會記錄密碼或任何語音內容。保留 180 天。</p>
+      <div class="row" style="margin-bottom:8px"><button type="button" id="auditRefresh">重新整理</button></div>
+      <div id="auditList"></div>
+    </section>
     <p class="muted small">頻道角色：主管＝可講、優先權高（可中斷一般成員）；一般＝可講；只聽＝只能收聽。管理員與調度員在未指派的頻道預設為主管，並可開啟「調度台」同時監聽多個頻道、處理來電佇列。發出緊急警報的人在警報期間擁有最高發話權。</p>
   </div>
 </div>
 <div id="toast" class="toast hidden"></div>
-<script src="/admin.js"></script>
+<script src="/tokenstore.js" data-then="/admin.js"></script>
 </body>
 </html>

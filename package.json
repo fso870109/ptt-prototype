@@ -5,7 +5,7 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "test": "node test/e2e.js"
+    "test": "node test/security-unit.js && node test/sanitize-test.js && node test/media-unit.js && node test/e2e.js && node test/hardening-e2e.js"
   },
   "keywords": [],
   "author": "",

@@ -62,9 +62,15 @@
       </div>
       <div id="rptList"></div>
     </section>
+    <section class="card">
+      <h2>操作紀錄</h2>
+      <p class="muted small">全部公司的誰在什麼時間做了哪些管理動作（新增或刪除帳號、改權限、重設密碼、邀請等）。不會記錄密碼或任何語音內容。保留 180 天。</p>
+      <div class="row" style="margin-bottom:8px"><button type="button" id="auditRefresh">重新整理</button></div>
+      <div id="auditList"></div>
+    </section>
   </div>
 </div>
 <div id="toast" class="toast hidden"></div>
-<script src="/platform.js"></script>
+<script src="/tokenstore.js" data-then="/platform.js"></script>
 </body>
 </html>

@@ -1,10 +1,11 @@
 'use strict';
+const AUDIT_PATH = '/api/admin/audit';
 // 管理後台：使用 /api/admin/*（需要管理員 token）
 const $ = (s) => document.querySelector(s);
 const ROLE_LABEL = { supervisor: '主管', member: '一般', listener: '只聽' };
 const USER_ROLE_LABEL = { user: '使用者', dispatcher: '調度員', org_admin: '公司管理員', admin: '平台管理員' };
 const SETTABLE_ROLES = { user: '使用者', dispatcher: '調度員', org_admin: '公司管理員' };
-let token = localStorage.getItem('ptt_token') || '';
+let token = GeeloToken.get();
 let me = null, users = [], channels = [];
 function esc(s) { return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
 function toast(t) { const el = $('#toast'); el.textContent = t; el.classList.remove('hidden'); clearTimeout(toast.t); toast.t = setTimeout(() => el.classList.add('hidden'), 3000); }
@@ -29,7 +30,7 @@ async function boot() {
 async function refresh() {
   const [u, c, a, s] = await Promise.all([api('GET', '/api/admin/users'), api('GET', '/api/admin/channels'), api('GET', '/api/admin/alerts'), api('GET', '/api/admin/settings').catch(() => ({ settings: { saveCaptions: false } }))]);
   users = u.users; channels = c.channels; renderUsers(); renderChannels(); renderAlerts(a.alerts);
-  loadReports();
+  loadReports(); loadAudit();
   loadCalls();
   loadInvites();
   const box = $('#saveCaptions');
@@ -72,7 +73,7 @@ $('#loginForm').addEventListener('submit', async (e) => {
   const r = await fetch('/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: $('#username').value.trim(), password: $('#password').value, org }) });
   const j = await r.json().catch(() => ({}));
   if (!r.ok) { $('#loginErr').textContent = j.message || '登入失敗'; return; }
-  token = j.token; localStorage.setItem('ptt_token', token); $('#password').value = ''; if ($('#org') && localStorage.getItem('ptt_org')) $('#org').value = localStorage.getItem('ptt_org');
+  token = j.token; GeeloToken.set(token); $('#password').value = ''; if ($('#org') && localStorage.getItem('ptt_org')) $('#org').value = localStorage.getItem('ptt_org');
 boot();
 });
 if ($('#saveCaptions')) $('#saveCaptions').addEventListener('change', async () => {
@@ -81,7 +82,7 @@ if ($('#saveCaptions')) $('#saveCaptions').addEventListener('change', async () =
     toast(j.settings && j.settings.saveCaptions ? '已開啟：最終字幕會存成文字' : '已關閉：字幕只即時顯示、不存檔');
   } catch {}
 });
-$('#logout').addEventListener('click', async () => { try { await api('POST', '/api/logout'); } catch {} localStorage.removeItem('ptt_token'); token = ''; location.reload(); });
+$('#logout').addEventListener('click', async () => { try { await api('POST', '/api/logout'); } catch {} await GeeloToken.clear(); token = ''; location.reload(); });
 $('#newUser').addEventListener('submit', async (e) => {
   e.preventDefault();
   const j = await api('POST', '/api/admin/users', { username: $('#nuUsername').value.trim(), displayName: $('#nuName').value.trim(), password: $('#nuPassword').value, role: $('#nuRole').value });
@@ -210,14 +211,22 @@ async function loadInvites() {
   try {
     const j = await api('GET', '/api/admin/invites');
     $('#invList').innerHTML = (j.invites || []).map(i => {
-      const st = i.revoked ? '已撤銷' : '有效';
+      const st = i.revoked ? '已撤銷' : (i.expiresAt && i.expiresAt < Date.now() ? '已過期' : (i.maxUses && (i.uses || 0) >= i.maxUses ? '已用完' : '有效'));
+      const exp = i.expiresAt ? ' · 到期 ' + new Date(i.expiresAt).toLocaleString('zh-TW', { hour12: false }) : '';
       return `<div class="rpt-item" data-id="${esc(i.id)}">
-        <div><b># ${esc(i.channelName)}</b> · ${i.kind === 'register' ? '邀請註冊' : '加入頻道'} · ${st} · ${i.uses || 0}${i.maxUses ? '/' + i.maxUses : ''} 次</div>
+        <div><b># ${esc(i.channelName)}</b> · ${i.kind === 'register' ? '邀請註冊' : '加入頻道'} · ${st} · ${i.uses || 0}${i.maxUses ? '/' + i.maxUses : ''} 次${exp}</div>
         <p class="muted small"><a class="link" href="${esc(i.url)}" target="_blank" rel="noopener">${esc(i.url)}</a></p>
-        <div class="qr-preview"><img alt="QR" src="/api/invites/${esc(i.code)}/qr"></div>
+        <div class="qr-preview"><img alt="QR" data-qrid="${esc(i.id)}"></div>
         ${i.revoked ? '' : '<button data-invrevoke="1">撤銷</button>'}
       </div>`;
     }).join('') || '<p class="muted">尚無邀請</p>';
+    // QR 圖用登入身分取得（網址裡不帶邀請碼）
+    $('#invList').querySelectorAll('img[data-qrid]').forEach(async (img) => {
+      try {
+        const r = await fetch('/api/admin/invites/' + encodeURIComponent(img.dataset.qrid) + '/qr', { headers: { Authorization: 'Bearer ' + token } });
+        if (r.ok) img.src = URL.createObjectURL(await r.blob());
+      } catch {}
+    });
   } catch {}
 }
 if ($('#callRefresh')) $('#callRefresh').addEventListener('click', loadCalls);
@@ -236,3 +245,22 @@ if ($('#invList')) $('#invList').addEventListener('click', async (e) => {
   await api('POST', '/api/admin/invites/' + id + '/revoke');
   toast('已撤銷'); loadInvites();
 });
+
+// ---------- 操作紀錄（稽核）----------
+const AUDIT_LABEL = (a) => {
+  const map = { create: '新增', update: '修改', delete: '刪除', action: '操作', revoke: '撤銷', 'reset-password': '重設密碼', password: '改密碼', kick: '踢下線' };
+  const parts = String(a || '').split('.');
+  const what = { users: '帳號', channels: '頻道', invites: '邀請', members: '頻道成員', reports: '問題回報', org: '公司', invite: '邀請', account: '帳號', plans: '方案', orgs: '公司' };
+  const v = parts.slice(2).map(x => map[x] || x).join(' ');
+  if (parts[0] === 'account') return parts[1] === 'self_delete' ? '自行刪除帳號' : '變更自己的密碼';
+  if (parts[0] === 'invite') return parts[1] === 'create' ? '建立邀請' : '撤銷邀請';
+  return (what[parts[1]] || parts[1] || '') + (v ? ' · ' + v : '');
+};
+async function loadAudit() {
+  const el = $('#auditList'); if (!el) return;
+  try {
+    const j = await api('GET', AUDIT_PATH + '?limit=200');
+    el.innerHTML = (j.audit || []).map(x => `<div class="rpt-item"><div><b>${esc(AUDIT_LABEL(x.action))}</b> · ${esc(x.actorName || x.actorId || '')}${x.target ? ' · 對象 ' + esc(x.target) : ''}</div><p class="muted small">${new Date(x.ts).toLocaleString('zh-TW', { hour12: false })}${x.orgId && AUDIT_PATH.includes('platform') ? ' · 公司 ' + esc(x.orgId) : ''} · <code>${esc(x.action)}</code></p></div>`).join('') || '<p class="muted">目前沒有紀錄</p>';
+  } catch { el.innerHTML = '<p class="muted">無法載入操作紀錄</p>'; }
+}
+if ($('#auditRefresh')) $('#auditRefresh').addEventListener('click', loadAudit);

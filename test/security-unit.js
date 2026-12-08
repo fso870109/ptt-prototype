@@ -94,5 +94,21 @@ const ok = (name, cond, extra = '') => { cond ? pass++ : fail++; console.log(con
     ok('沒設定測試密語（或太短）時完全關閉', render(R(base, '::1', { 'x-geelo-test-ip': '10.9.1.2', 'x-geelo-test-secret': '' })) === real && CI.makeClientIp({ env: { RENDER: 'true', TEST_IP_SECRET: 'short' } })(R(base, '::1', { 'x-geelo-test-ip': '10.9.1.2', 'x-geelo-test-secret': 'short' })) === real);
     ok('指定的測試位址格式不對時不採用', withSecret(R(base, '::1', { 'x-geelo-test-ip': '<script>', 'x-geelo-test-secret': sec })) === real);
   }
+  {
+    // 資料庫 SSL：Neon 要驗證憑證；本機不用 SSL；舊 Render 庫只加密
+    const { sslFor } = require('../lib/pgssl');
+    const neon = 'postgresql://u:p@ep-x-pooler.c-5.ap-southeast-1.aws.neon.tech/db?sslmode=require';
+    ok('Neon 連線：加密並驗證憑證', JSON.stringify(sslFor(neon, {})) === '{"rejectUnauthorized":true}');
+    ok('本機資料庫：不用 SSL', sslFor('postgres://u@127.0.0.1:5432/db', {}) === undefined);
+    ok('舊 Render 資料庫：只加密不驗證（只在搬家時用）', sslFor('postgres://u:p@dpg-abc123-a.singapore-postgres.render.com/db', {}).rejectUnauthorized === false);
+    ok('PGSSL_VERIFY=0 緊急關閉驗證', sslFor(neon, { PGSSL_VERIFY: '0' }).rejectUnauthorized === false);
+  }
+  {
+    // 操作紀錄：不記密碼、動作名稱正確
+    const { describe, pickDetail } = require('../lib/audit');
+    const d = pickDetail({ username: 'a', password: 'secret-pw-1', newPassword: 'x', role: 'member', token: 'tkn' });
+    ok('操作紀錄的細節不含密碼或 token', !JSON.stringify(d).includes('secret-pw-1') && !JSON.stringify(d).includes('tkn') && d.username === 'a');
+    ok('操作紀錄的動作名稱', describe('POST', '/api/admin/users').action === 'admin.users.create' && describe('GET', '/api/admin/users') === null && describe('POST', '/api/invites').action === 'invite.create');
+  }
   console.log(`\n${pass}/${pass + fail} 通過`); process.exit(fail ? 1 : 0);
 })();

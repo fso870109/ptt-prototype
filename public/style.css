@@ -195,3 +195,7 @@ a.link,a.link:visited{color:var(--accent2);text-decoration:none}
 html.big body{zoom:1.25}
 .big-chk{display:flex;align-items:center;gap:10px;font-size:16px;margin:12px 0}
 .big-chk input{width:22px;height:22px}
+
+/* 允許雙指放大（視力不好的人需要）；按鈕上取消「點兩下放大」避免誤觸，對講鍵本身完全不吃手勢 */
+button,.tabs,.ptt-wrap{touch-action:manipulation}
+.ptt,.sos{touch-action:none}

@@ -652,7 +652,7 @@ function walk(d) { let out = []; if (!fs.existsSync(d)) return out; for (const f
     const ICH = invCh.body.channel.id; created.channels.push(ICH);
     await http('PUT', `/api/admin/channels/${ICH}/members/${sup.id}`, { role: 'supervisor' }, adminTok);
     const invByAdmin = await http('POST', '/api/admin/invites', { channelId: ICH, kind: 'join', maxUses: 2, expiresInHours: 24 }, adminTok);
-    ok('管理員可產生邀請連結', invByAdmin.status === 201 && invByAdmin.body.invite && invByAdmin.body.invite.url.includes('/join?code='));
+    ok('管理員可產生邀請連結', invByAdmin.status === 201 && invByAdmin.body.invite && invByAdmin.body.invite.url.includes('/join#code='));
     const invQr = await fetch(BASE + '/api/invites/' + invByAdmin.body.invite.code + '/qr');
     const qrTxt = await invQr.text();
     ok('邀請 QR 由本機產生 SVG', invQr.status === 200 && /<svg/i.test(qrTxt) && !qrTxt.includes('http://api.qrserver'));
@@ -737,7 +737,7 @@ function walk(d) { let out = []; if (!fs.existsSync(d)) return out; for (const f
       const invCode = invS.body && invS.body.invite && invS.body.invite.code;
       const invR = await fetch(BASE + '/api/invites/' + invCode, { headers: { 'X-Forwarded-Proto': 'javascript', 'X-Forwarded-Host': 'x%0aalert(1)' } });
       const invJ = await invR.json().catch(() => ({}));
-      ok('邀請連結只會是 http/https 網址', invR.status === 200 && /^https?:\/\/[A-Za-z0-9.:-]+\/join\?code=/.test(invJ.invite.url), invJ.invite && invJ.invite.url);
+      ok('邀請連結只會是 http/https 網址', invR.status === 200 && /^https?:\/\/[A-Za-z0-9.:-]+\/join#code=/.test(invJ.invite.url), invJ.invite && invJ.invite.url);
       if (invS.body && invS.body.invite) await http('DELETE', '/api/admin/invites/' + invS.body.invite.id, null, adminTok);
 
       // WebSocket：文字洗版限速、語音封包檢查、警報位置檢查
@@ -925,7 +925,7 @@ function walk(d) { let out = []; if (!fs.existsSync(d)) return out; for (const f
       const files = walk(DATA_DIR).map(f => path.relative(DATA_DIR, f));
       const txt = fs.existsSync(path.join(DATA_DIR, 'db.json')) ? fs.readFileSync(path.join(DATA_DIR, 'db.json'), 'utf8') : '';
       const sep = require('path').sep;
-      const allow = f => f === 'db.json' || f === 'chat.json' || f === 'reports.json' || f === 'call-logs.json'
+      const allow = f => f === 'db.json' || f === 'audit.json' || f === 'chat.json' || f === 'reports.json' || f === 'call-logs.json'
         || f === 'photos' || f.startsWith('photos' + sep)
         || f === 'report-shots' || f.startsWith('report-shots' + sep);
       localOk = files.every(allow) && !/RIFF|WAVE/.test(txt);

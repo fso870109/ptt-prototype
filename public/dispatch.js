@@ -3,7 +3,7 @@
   const SR = 16000, FRAME = 1600, MAX_BUF = 12;
   const WS_PATH = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws';
 
-  let token = localStorage.getItem('ptt_token') || '';
+  let token = GeeloToken.get();
   let me = null, channels = [], online = [], alerts = [], queue = [], dispatchers = [];
   let listen = new Set();
   let selected = null; // {type:'ch'|'user', id}
@@ -35,12 +35,12 @@
       const org = ($('org') && $('org').value.trim()) || localStorage.getItem('ptt_org') || '';
       if (org) localStorage.setItem('ptt_org', org);
       const j = await post('/api/login', { username: $('username').value.trim(), password: $('password').value, org });
-      token = j.token; localStorage.setItem('ptt_token', token);
+      token = j.token; GeeloToken.set(token);
       if (j.user.role !== 'admin' && j.user.role !== 'org_admin' && j.user.role !== 'dispatcher') { $('loginBox').classList.add('hidden'); $('denied').classList.remove('hidden'); return; }
       boot(j.user);
     } catch (err) { $('loginErr').textContent = err.message; }
   };
-  $('logout').onclick = () => { localStorage.removeItem('ptt_token'); location.reload(); };
+  $('logout').onclick = () => { GeeloToken.clear().finally(() => location.reload()); };
   $('xferBtn').onclick = () => { if (held && $('xferTo').value) send({ t: 'dispatch_transfer', id: held.id, to: $('xferTo').value }); };
   $('doneBtn').onclick = () => { if (held) send({ t: 'dispatch_done', id: held.id }); };
 
@@ -48,7 +48,7 @@
     fetch('/api/me', { headers: { authorization: 'Bearer ' + token } }).then(r => r.ok ? r.json() : Promise.reject()).then(j => {
       if (j.user.role !== 'admin' && j.user.role !== 'org_admin' && j.user.role !== 'dispatcher') { $('loginBox').classList.add('hidden'); $('denied').classList.remove('hidden'); return; }
       boot(j.user);
-    }).catch(() => { token = ''; localStorage.removeItem('ptt_token'); });
+    }).catch(() => { token = ''; GeeloToken.clear(); });
   }
 
   function boot(user) {
@@ -61,7 +61,7 @@
     if (user.role !== 'admin' && user.role !== 'org_admin') $('adminLink').classList.add('hidden');
     if (!map) {
       map = L.map('map').setView([23.97, 120.98], 7);
-      L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { attribution: '&copy; OpenStreetMap', maxZoom: 19 }).addTo(map);
+      L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { attribution: '&copy; OpenStreetMap', maxZoom: 19, referrerPolicy: 'strict-origin' }).addTo(map);
     }
     connect();
     loadCalls();
@@ -75,7 +75,7 @@
     setConn(false, '連線中…');
     ws = new WebSocket(WS_PATH); ws.binaryType = 'arraybuffer';
     ws.onopen = () => { setConn(true, '已連線'); send({ t: 'hello', token }); clearInterval(pingTimer); pingTimer = setInterval(() => send({ t: 'ping' }), 20000); };
-    ws.onclose = () => { setConn(false, '已斷線'); clearInterval(pingTimer); clearTimeout(wsTimer); wsTimer = setTimeout(connect, 1500); };
+    ws.onclose = (ev) => { const many = ev && ev.code === 4009; setConn(false, many ? '這個帳號在太多地方同時登入，1 分鐘後再連' : '已斷線'); clearInterval(pingTimer); clearTimeout(wsTimer); wsTimer = setTimeout(connect, many ? 60000 : 1500); };
     ws.onerror = () => {};
     ws.onmessage = (ev) => {
       if (typeof ev.data !== 'string') { onAudio(ev.data); return; }
@@ -109,7 +109,7 @@
         case 'loc_remove': dropLoc(m.id); break;
         case 'alert': upsertAlert(m.alert); showAlert(m.alert); break;
         case 'alert_end': alerts = alerts.filter(a => a.id !== m.id); renderAlerts(); toast('警報已由 ' + (m.by || '系統') + ' 解除'); break;
-        case 'kicked': toast(m.msg || '連線已結束'); localStorage.removeItem('ptt_token'); setTimeout(() => location.reload(), 800); break;
+        case 'kicked': toast(m.msg || '連線已結束'); GeeloToken.clear(); setTimeout(() => location.reload(), 800); break;
       }
     };
   }

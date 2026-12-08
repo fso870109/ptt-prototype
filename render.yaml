@@ -1,5 +1,5 @@
-# Render Blueprint：把免費 Postgres 的連線字串接到 web service（DATABASE_URL）
-# 兩者都是 free 方案、新加坡機房。ADMIN_PASSWORD 不放在這裡（sync: false，到 Render 後台或 API 設定）。
+# Render Blueprint：web service（free、新加坡）。資料庫用 Neon（free），連線字串放在 Render 後台的環境變數，不放在這裡。
+# 注意：Render 帳號沒有連結 GitHub，這份檔案只是設定紀錄；實際設定以 Render 後台為準。
 services:
   - type: web
     name: ptt-prototype
@@ -10,20 +10,17 @@ services:
     buildCommand: npm ci
     startCommand: node server.js
     healthCheckPath: /api/health
-    autoDeploy: true
+    autoDeploy: false
     envVars:
-      - key: DATABASE_URL
-        fromDatabase:
-          name: ptt-prototype-db
-          property: connectionString
+      - key: NEXT_DATABASE_URL   # Neon 連線字串（含 sslmode=require）
+        sync: false
       - key: ADMIN_USERNAME
         value: admin
       - key: ADMIN_PASSWORD
         sync: false
-databases:
-  - name: ptt-prototype-db
-    plan: free
-    region: singapore
-    databaseName: ptt_prototype_db
-    user: ptt_prototype_db_user
-    postgresMajorVersion: "16"
+      - key: PUBLIC_URL
+        sync: false
+      - key: KEEPALIVE_HOURS
+        sync: false
+      - key: TEST_IP_SECRET
+        sync: false

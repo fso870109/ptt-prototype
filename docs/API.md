@@ -28,7 +28,7 @@
 登入失敗（帳密錯誤）同一 IP+帳號累計 10 次後鎖 10 分鐘，回 `429`。
 
 ### 1.3 CORS
-REST API 回應含 `Access-Control-Allow-Origin: *` 與 `Access-Control-Allow-Headers: Authorization, Content-Type`，原生 App 可從其他 origin 呼叫。WebSocket 本身不受 CORS 限制。
+REST API 只對本站網址（`PUBLIC_URL`）與環境變數 `CORS_ORIGINS` 列出的網址回 `Access-Control-Allow-Origin`（並帶 `Vary: Origin`），**不再是 `*`**。原生 App（Android／iOS）不受 CORS 限制，照常呼叫。WebSocket 本身不受 CORS 限制。網頁的 CSP `connect-src` 只允許本站與本站的 `wss://`，`Referrer-Policy: same-origin`。
 
 ### 1.4 角色
 
@@ -256,7 +256,7 @@ wss://<host>/ws
 - 斷線後請用指數退避加重試抖動重連（建議 1s 起、上限約 10s，延遲乘上約 0.7–1.3 的隨機係數）。裝置從離線恢復或 Wi-Fi／行動網路切換時應主動重連。
 - 重連後送 `hello`，可帶 `resume.channel` 讓伺服器用同一 token 快速恢復 session 並自動重新加入頻道；若省略，伺服器會使用該使用者上次成功加入的頻道。客戶端應恢復 UI 狀態、重送斷線期間排隊的文字訊息。若斷線時正在講話，伺服器會以 `talk_end.reason = "disconnect"` 釋放發言權，客戶端應提示使用者。
 
-關閉代碼：`4001` 認證失敗或逾時；`4003` 帳號被停用／密碼已重設。
+關閉代碼：`4001` 認證失敗或逾時；`4003` 帳號被停用／密碼已重設；`4008` 同一來源位址太多還沒登入的連線（上限 20）；`4009` 同一帳號同時超過 5 條連線，伺服器關掉最舊的那條（關閉前會送 `{ "t":"error", "code":"too_many_connections" }`）。客戶端收到 4009 時**不要**自動重連，以免互相踢來踢去。
 
 ### 3.2 客戶端 → 伺服器（JSON）
 
@@ -695,13 +695,14 @@ offset 4: pcm s16le ...          —— 與發送端送出的位元組相同
   ]
 }
 ```
-`since` 預設 0（只回傳 `ts > since`）；`limit` 預設 100、上限 200。依時間正序。
+`since` 預設 0：回傳**最新的** `limit` 則；`since > 0` 時回傳 `ts > since` 的前 `limit` 則（補抓新訊息用）。`limit` 預設 100、上限 200。結果一律依時間正序。
 
 ### 8.2 `POST /api/messages`
 ```json
 { "conv": "lobby", "text": "你好" }
 ```
 成功 `201 { "message": { ... kind:"text" } }`。文字去掉頭尾空白後不可為空，最長 2000 字。  
+每個帳號約每秒 3 則（可瞬間連送 10 則），太快回 `429 rate_limited`。  
 一對一允許對方離線（與語音不同）。
 
 也可透過 WebSocket 送 `{ "t": "chat", "conv": "lobby", "text": "你好" }`，效果相同。
@@ -716,6 +717,8 @@ offset 4: pcm s16le ...          —— 與發送端送出的位元組相同
 - 解碼後大小 **≤ 220 KB**（客戶端應壓到約 200 KB 以內），超過回 `413 too_large`
 - 以檔頭辨識 MIME，只接受 **JPEG / WebP / PNG**（`bad_type`）
 - 請求 JSON 上限約 400 KB
+- 每個帳號約每 6 秒 1 張（可瞬間連送 5 張），太快回 `429 rate_limited`
+- 全站照片總量已滿時回 `507 storage_full`（不會刪別家公司的照片）
 
 客戶端建議：長邊縮到 ≤ 1280，再以 WebP 或 JPEG 品質約 0.8 往下調到 ≤ 200 KB（網頁版已實作）。
 
@@ -734,11 +737,12 @@ offset 4: pcm s16le ...          —— 與發送端送出的位元組相同
 ```
 
 ### 8.6 保留與清理
+- 文字訊息保留 **90 天**，每個對話最多保留最新 **1000** 則
 - 照片保留 **7 天**（依上傳時間）
-- 所有照片合計超過 **300 MB** 時，由最舊的開始刪，直到低於上限
+- 每家公司照片容量 **60 MB**（`PHOTO_ORG_QUOTA_MB`），超過時只刪**該公司**最舊的照片；全站合計上限 **300 MB**，滿了暫停收新照片
 - 啟動時清理一次，之後每小時一次
 - 刪除頻道時一併刪該頻道的文字／照片；刪除使用者時刪其私訊對話
-- 免費 Postgres 總容量 1 GB，請把照片配額與狀態 JSON 一併計算
+- Neon free 總容量 0.5 GB，請把照片配額與狀態 JSON 一併計算
 
 ### 8.7 網頁調度台 `/dispatch`
 
@@ -869,15 +873,29 @@ offset 4: pcm s16le ...          —— 與發送端送出的位元組相同
 
 ## 16. 頻道邀請與 QR Code
 
-管理員或頻道主管可產生邀請（可設有效期、次數，可撤銷）。QR Code 由伺服器以本地 `qrcode` 函式庫產生 SVG，不呼叫外部 API。公開加入頁：`/join?code=`。
+管理員或頻道主管可產生邀請（有效期、次數、可撤銷）。QR Code 由伺服器以本地 `qrcode` 函式庫產生 SVG，不呼叫外部 API。
 
-- `POST /api/admin/invites` 或 `POST /api/invites` `{ channelId, kind: "join"|"register", maxUses, expiresInHours }`
-- `GET /api/admin/invites`、`GET /api/invites`（列出自己權限內的邀請）
-- `POST /api/admin/invites/:id/revoke` 或 `POST /api/invites/:code/revoke`
-- `GET /api/invites/:code`、`GET /api/invites/:code/qr`
-- `POST /api/invites/:code/accept`（需登入，加入頻道）
-- `POST /api/invites/:code/register` `{ username, password, displayName }`（`kind` 必須是 `register`，仍受人數上限）
+**預設與上限**：沒填 `expiresInHours` 時 **7 天**到期、沒填 `maxUses` 時最多 **10 次**；最長 720 小時（30 天）、最多 1000 次。建立者刪除帳號時，他建立的邀請全部自動撤銷。
 
+**邀請連結**：`/join#code=<code>`（邀請碼在 `#` 後面，瀏覽器不會送到伺服器，不會留在存取紀錄）。舊格式 `/join?code=` 仍可開啟，頁面會自動改成新格式。App 解析 QR 時請同時支援兩種格式。
+
+**建議用法（邀請碼放在 POST 內文，不放網址）**：
+- `POST /api/invites/lookup` `{ code }` → `{ invite }`（公開；查不到 `404`，已撤銷／過期／用完 `410`；同一 IP 查錯太多次回 `429`）
+- `POST /api/invites/qr` `{ code }` → SVG
+- `POST /api/invites/accept` `{ code }`（需登入，加入頻道）
+- `POST /api/invites/register` `{ code, username, password, displayName }`（`kind` 必須是 `register`，仍受人數上限）
+- `POST /api/invites/revoke` `{ code }` 或 `{ id }`（建立者、該頻道主管或公司管理員）
+- 後台：`POST /api/admin/invites`、`GET /api/admin/invites`、`GET /api/admin/invites/:id/qr`（需登入）、`POST /api/admin/invites/:id/revoke`
+
+建立：`POST /api/admin/invites` 或 `POST /api/invites` `{ channelId, kind: "join"|"register", maxUses, expiresInHours }`；列出：`GET /api/admin/invites`、`GET /api/invites`。
+
+**舊版相容（0.5.x App 仍在用，之後會移除）**：`GET /api/invites/:code`、`GET /api/invites/:code/qr`、`POST /api/invites/:code/accept`、`POST /api/invites/:code/register`、`POST /api/invites/:code/revoke`。
+
+## 17. 管理操作紀錄（稽核）
+- `GET /api/admin/audit?limit=&since=`：公司管理員看自己公司的紀錄
+- `GET /api/platform/audit?orgId=&limit=&since=`：平台管理員看全部（可指定公司）
+- 每筆：`{ id, ts, orgId, actorId, actorName, actorRole, action, target, detail }`。`action` 例：`admin.users.create`、`admin.users.reset-password`、`invite.create`、`invite.revoke`、`platform.org.create`、`account.self_delete`。`detail` 只存白名單欄位，**不存密碼**（改密碼只記 `passwordChanged: true`）。
+- 只記成功（HTTP 2xx）的寫入動作；保留 180 天。
 
 ## 安全與限速（2026-11 全面檢查後）
 - 登入：同一 IP＋帳號錯 10 次鎖 10 分鐘；同一帳號（不分 IP）錯 30 次鎖 15 分鐘；同一 IP 錯 100 次鎖 15 分鐘，回 `429 too_many_attempts`。帳號不存在時回應時間與密碼錯誤相同。

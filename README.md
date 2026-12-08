@@ -82,20 +82,28 @@ Geelo（中文名：吉洛）是對標 Zello 的即時對講網頁應用，行�
 - 持久化（`lib/store.js`）：有 `DATABASE_URL` 時用 **Postgres**（一張表 `ptt_state`，整份狀態存成一列 JSONB）；沒有時用 `data/db.json`（本機開發用）。
 - 依賴：`ws`、`pg`；前端純 HTML/CSS/JS，Leaflet 放在 `public/vendor`。
 
-## 雲端部署（Render）與持久化
+## 雲端部署（Render ＋ Neon）與持久化
 | 資源 | 方案 | 說明 |
 |---|---|---|
-| Web Service `ptt-prototype` | free | Node，`npm ci` / `node server.js`，健康檢查 `/api/health` |
-| Postgres `ptt-prototype-db` | free | 存公司、方案佔位、帳號、頻道、角色、session |
+| Web Service `ptt-prototype`（Render，新加坡） | free | Node，`npm ci` / `node server.js`，健康檢查 `/api/health`，前面有 Cloudflare |
+| Postgres（**Neon**，AWS ap-southeast-1 新加坡） | free | 存公司、方案佔位、帳號、頻道、角色、session、文字／照片、對講紀錄、問題回報、操作紀錄 |
 
-環境變數：`ADMIN_USERNAME`、`ADMIN_PASSWORD`（不放在 repo）、`DATABASE_URL`（由 `render.yaml` 的 `fromDatabase` 帶入）。可選 `PLATFORM_ORG_CODE`（預設 `PLATFORM`）作為平台管理員登入用的代碼。
+環境變數（值都不放在 repo）：`ADMIN_USERNAME`、`ADMIN_PASSWORD`、`NEXT_DATABASE_URL`（Neon 連線字串；伺服器優先用它，沒有才用 `DATABASE_URL`）、`PUBLIC_URL`（邀請連結用的網址）、`KEEPALIVE_HOURS`、`TEST_IP_SECRET`（只給自動測試指定來源位址）。可選：`PLATFORM_ORG_CODE`（預設 `PLATFORM`）、`CORS_ORIGINS`（逗號分隔，允許跨站呼叫 API 的網址；預設只有 `PUBLIC_URL`）、`PHOTO_ORG_QUOTA_MB`（每家公司照片容量，預設 60）、`PGSSL_VERIFY=0`（緊急時關閉資料庫憑證驗證，平常不要設）。
+
+- 連 Neon 一律走 TLS 並**驗證憑證**（`lib/pgssl.js`）。
+- 舊的 Render free Postgres 已不再使用（2026-12-10 00:48 台北時間到期），資料已在 2026-12 搬到 Neon。
+- 備份：用 `@neondatabase/serverless` 走 HTTPS 匯出 5 張表（`ptt_state`、`ptt_call_logs`、`ptt_reports`、`ptt_chat`、`ptt_photos`）與 `ptt_audit` 成 JSON，存放在專案外、權限 600 的檔案（不要放進 repo）。
+
+### 保留期間與容量（伺服器每小時清理）
+- 文字訊息 90 天、每個對話最多 1000 則；照片 7 天，每家公司 60MB、全站 300MB（滿了只刪該公司最舊的照片，全站滿了暫停收照片）。
+- 對講紀錄 7 天、問題回報 90 天、管理操作紀錄（`ptt_audit`）180 天。語音不保存。
+- 邀請預設 7 天、10 次（最長 30 天、最多 1000 次）；邀請連結格式為 `/join#code=…`（邀請碼不會出現在伺服器紀錄）。
 
 ### 免費方案限制（重要）
-- **Free Postgres 30 天後到期**：本資料庫建立於 2026-11-10，**2026-12-10 00:48（台北時間）到期**；到期後有 14 天寬限期可升級成付費方案，之後 Render 會**刪除資料庫與所有資料**。Free Postgres 也**沒有備份**，Render 可能隨時維護重啟；每個 workspace 只能有一個 free Postgres，容量 1 GB。
-  - 到期前若要繼續免費使用：建新的 free Postgres、把 `ptt_state` 那一列匯出再匯入（或重新建立帳號），並更新 `DATABASE_URL`。
-  - 如果資料庫不可用或沒設 `DATABASE_URL`，伺服器會改用容器內的 `data/db.json`：**重新部署、重啟或休眠後帳號與頻道都會消失**，只剩環境變數建立的管理員與「大廳」。
-- **Web Service 閒置 15 分鐘會休眠**，下一個人打開要等約 1 分鐘喚醒；每月 750 免費小時、頻寬有上限。
-- 本 repo 推送到 GitHub 後 **Render 不會自動部署**（Render 帳號沒有連結 GitHub），需在 Render 後台或用 API 手動部署。
+- **Web Service 閒置 15 分鐘會休眠**，下一個人打開要等約 1 分鐘喚醒；每月 750 免費小時、頻寬有上限。台北時間 01:00–06:00 由 GitHub Actions（`.github/workflows/keepalive.yml`）與伺服器自己的保持喚醒機制維持在線。
+- Neon free：容量 0.5GB、閒置會自動暫停（第一次查詢稍慢）。
+- 推送到 GitHub 後 **Render 不會自動部署**（Render 帳號沒有連結 GitHub），需在 Render 後台或用 Render API／MCP 的「deploy」手動部署。
+- 每次推送會跑 GitHub Actions 的 CI（`.github/workflows/ci.yml`）：`npm audit` ＋ 單元測試 ＋ 端對端測試。
 
 ## 檔案
 | 路徑 | 說明 |
@@ -109,10 +117,14 @@ Geelo（中文名：吉洛）是對標 Zello 的即時對講網頁應用，行�
 | `public/platform.html` `platform.js` | 平台後台 |
 | `public/dispatch.html` `dispatch.js` `dispatch.css` | 網頁調度台 |
 | `public/vendor/leaflet/` | Leaflet 1.9.4 |
-| `render.yaml` | Render Blueprint（web service + free Postgres） |
+| `render.yaml` | Render Blueprint（web service；資料庫改用 Neon，連線字串在環境變數） |
+| `lib/pgssl.js` | 資料庫 TLS 設定（Neon 驗證憑證） |
+| `lib/audit.js` | 管理操作紀錄（180 天） |
+| `public/tokenstore.js` | 網頁版登入 token 加密保存（瀏覽器不可匯出的金鑰） |
 | `docs/API.md` | 供原生 App 使用的協定說明 |
-| `lib/media.js` | 文字／照片儲存與 7 天／容量清理 |
+| `lib/media.js` | 文字（90 天／每對話 1000 則）與照片（7 天、每家公司容量）儲存與清理 |
 | `test/e2e.js` | 協定層測試（多帳號；登入、後台、權限、優先搶話、位置、警報、文字／照片、調度台、多公司隔離／座位／到期／金流佔位、即時字幕、不保存錄音） |
+| `test/hardening-e2e.js` | 安全強化測試（邀請期限／撤銷、頻率限制、連線上限、跨公司警報、操作紀錄、CORS／CSP） |
 | `test/browser_e2e.py` | 真實瀏覽器測試（Chromium + 假麥克風 + 模擬定位） |
 
 ## 本機啟動
@@ -126,6 +138,8 @@ ADMIN_USERNAME=admin ADMIN_PASSWORD='至少8字元的密碼' node server.js     
 ### 測試
 ```bash
 ADMIN_USERNAME=admin ADMIN_PASSWORD=... node test/e2e.js http://localhost:8800 --data-dir=./data
+ADMIN_USERNAME=admin ADMIN_PASSWORD=... GEELO_TEST_SECRET=... node test/hardening-e2e.js http://localhost:8800
+node test/security-unit.js && node test/sanitize-test.js
 ADMIN_USERNAME=admin ADMIN_PASSWORD=... python3 test/browser_e2e.py http://localhost:8800
 ```
 測試會自己建立 `t_` 開頭的帳號與頻道，結束時刪除。

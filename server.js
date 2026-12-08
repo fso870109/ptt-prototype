@@ -9,7 +9,8 @@ const crypto = require('crypto');
 const { WebSocketServer } = require('ws');
 const { Store } = require('./lib/store');
 const A = require('./lib/auth');
-const { Media, PHOTO_MAX_BYTES, PHOTO_RETENTION_MS, PHOTO_QUOTA_BYTES, TEXT_MAX, ALLOWED_MIME, sniffMime } = require('./lib/media');
+const { Media, PHOTO_MAX_BYTES, PHOTO_RETENTION_MS, PHOTO_QUOTA_BYTES, PHOTO_ORG_QUOTA_BYTES, CHAT_RETENTION_MS, CHAT_PER_CONV_MAX, TEXT_MAX, ALLOWED_MIME, sniffMime } = require('./lib/media');
+const { Audit, describe: auditDescribe, pickDetail: auditDetail } = require('./lib/audit');
 const Orgs = require('./lib/orgs');
 const Billing = require('./lib/billing');
 const Stt = require('./lib/stt');
@@ -46,6 +47,15 @@ if (process.env.OPUS_DISABLED !== '1') {
 /** 令牌桶限速：rate = 每秒補充數，burst = 上限 */
 function takeToken(b, rate, burst) { const t = Date.now(); b.t = Math.min(burst, b.t + (t - b.at) / 1000 * rate); b.at = t; if (b.t < 1) return false; b.t -= 1; return true; }
 const SESSION_DAYS = 30;
+// HTTP 的發文限速（每個帳號一個令牌桶）：文字跟 WebSocket 一樣每秒 3 則、可短暫衝到 10 則；照片每 6 秒 1 張、最多連傳 5 張
+const httpBuckets = new Map(); // key -> {t, at}
+function httpLimited(key, rate, burst) { let b = httpBuckets.get(key); if (!b) { b = { t: burst, at: Date.now() }; httpBuckets.set(key, b); } return !takeToken(b, rate, burst); }
+setInterval(() => { const cut = Date.now() - 10 * 60e3; for (const [k, b] of httpBuckets) if (b.at < cut) httpBuckets.delete(k); }, 60e3).unref();
+// 每個帳號同時最多幾條 WebSocket 連線（手機＋網頁＋調度台綽綽有餘）；超過時關掉最舊的那條
+const MAX_SOCKETS_PER_USER = 5;
+// 還沒登入的 WebSocket：同一來源位址最多同時 20 條
+const MAX_PREAUTH_PER_IP = 20;
+const preauthByIp = new Map();
 
 // 頻道角色：主管 > 一般 > 只聽（只聽不能講）；警報中的發送者 = 100（最高）
 const CH_ROLES = { supervisor: { label: '主管', prio: 3, talk: true }, member: { label: '一般', prio: 2, talk: true }, listener: { label: '只聽', prio: 0, talk: false } };
@@ -57,6 +67,7 @@ const store = new Store({ databaseUrl: DB_URL, dataDir: process.env.DATA_DIR || 
 const media = new Media(store);
 const reports = new Reports(store);
 const callLog = new CallLog(store);
+const audit = new Audit(store);
 const apns = new Apns.Apns();
 const D = () => store.doc;
 const now = () => Date.now();
@@ -469,13 +480,14 @@ async function notifyTalkStart(conv, fromUser, streamId) {
     } catch (e) { console.error('[apns] send', e.message); }
   }
 }
+// 邀請連結把邀請碼放在 # 後面：瀏覽器不會把 # 後面的內容送到伺服器，所以不會出現在伺服器或 CDN 的存取紀錄、也不會被轉送給其他網站
 function inviteAbsUrl(req, code) {
-  if (process.env.PUBLIC_URL) return process.env.PUBLIC_URL.replace(/\/$/, '') + '/join?code=' + encodeURIComponent(code);
+  if (process.env.PUBLIC_URL) return process.env.PUBLIC_URL.replace(/\/$/, '') + '/join#code=' + encodeURIComponent(code);
   let proto = String(req.headers['x-forwarded-proto'] || 'http').split(',')[0].trim().toLowerCase();
   if (proto !== 'https') proto = 'http';
   let host = String(req.headers['x-forwarded-host'] || req.headers.host || 'localhost').split(',')[0].trim();
   if (!/^[A-Za-z0-9.-]+(:\d{1,5})?$/.test(host)) host = 'localhost';
-  return proto + '://' + host + '/join?code=' + encodeURIComponent(code);
+  return proto + '://' + host + '/join#code=' + encodeURIComponent(code);
 }
 async function qrSvg(text) {
   const QR = require('qrcode');
@@ -488,22 +500,42 @@ function rememberChannel(u, chId) {
 
 // ---------- HTTP ----------
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json; charset=utf-8', '.webmanifest': 'application/manifest+json', '.png': 'image/png', '.svg': 'image/svg+xml', '.csv': 'text/csv; charset=utf-8', '.wasm': 'application/wasm' };
+// CORS：網頁版和本站同源，不需要 CORS；Android／iOS 原生 App 不受 CORS 限制。
+// 只對「自己的網址」（PUBLIC_URL）和本機開發開放跨來源，其他網站一律不給。
+const ALLOWED_ORIGINS = new Set([process.env.PUBLIC_URL ? process.env.PUBLIC_URL.replace(/\/$/, '') : ''].concat(String(process.env.CORS_ORIGINS || '').split(',').map(s => s.trim().replace(/\/$/, ''))).filter(Boolean));
+function originAllowed(origin) {
+  if (!origin) return false;
+  if (ALLOWED_ORIGINS.has(origin)) return true;
+  return !process.env.RENDER && /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin);
+}
 function cors(res) {
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, PUT, DELETE, OPTIONS');
+  const origin = res.req && res.req.headers.origin;
+  res.setHeader('Vary', 'Origin');
+  if (originAllowed(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, PUT, DELETE, OPTIONS');
+  }
 }
 function json(res, code, obj) { cors(res); res.writeHead(code, { 'Content-Type': MIME['.json'], 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' }); res.end(JSON.stringify(obj)); }
 // 網頁的安全標頭：只允許載入本站的程式碼（'wasm-unsafe-eval' 只放行 WebAssembly，用在語音壓縮 Opus，不允許 eval 字串）；地圖圖磚來自 OpenStreetMap；禁止被別的網站嵌入（防點擊劫持）
 const CSP = [
   "default-src 'self'", "script-src 'self' 'wasm-unsafe-eval'", "style-src 'self' 'unsafe-inline'",
   "img-src 'self' data: blob: https://*.tile.openstreetmap.org https://tile.openstreetmap.org",
-  "connect-src 'self' ws: wss:", "media-src 'self' blob:", "worker-src 'self'", "manifest-src 'self'",
+  "connect-src 'self' __WS__", "media-src 'self' blob:", "worker-src 'self'", "manifest-src 'self'",
   "object-src 'none'", "base-uri 'self'", "form-action 'self'", "frame-ancestors 'none'"
 ].join('; ');
+// connect-src 只放行「本站」的 WebSocket（舊版 Safari 的 'self' 不含 wss:，所以明確寫出本站網址）
+function wsOrigins(req) {
+  const host = String(req.headers.host || '').trim();
+  if (!/^[A-Za-z0-9.-]+(:\d{1,5})?$/.test(host)) return '';
+  const https = String(req.headers['x-forwarded-proto'] || '').startsWith('https');
+  return (https ? 'wss://' : 'ws://') + host;
+}
 function securityHeaders(req) {
-  const h = { 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'strict-origin-when-cross-origin', 'X-Frame-Options': 'DENY',
-    'Permissions-Policy': 'microphone=(self), geolocation=(self), camera=(self)', 'Content-Security-Policy': CSP };
+  // Referrer-Policy：same-origin＝連到別的網站時完全不帶來源網址（地圖圖磚另在 Leaflet 設定只帶網域，符合 OpenStreetMap 使用規範）
+  const h = { 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'same-origin', 'X-Frame-Options': 'DENY',
+    'Permissions-Policy': 'microphone=(self), geolocation=(self), camera=(self)', 'Content-Security-Policy': CSP.replace('__WS__', wsOrigins(req)).replace(/ +;/g, ';') };
   if (String(req.headers['x-forwarded-proto'] || '').startsWith('https')) h['Strict-Transport-Security'] = 'max-age=15552000';
   return h;
 }
@@ -511,7 +543,7 @@ function readBody(req, max = 20000) {
   return new Promise((resolve) => {
     let size = 0; const chunks = [];
     req.on('data', (c) => { size += c.length; if (size > max) { req.destroy(); resolve(null); } else chunks.push(c); });
-    req.on('end', () => { try { resolve(chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : {}); } catch { resolve(null); } });
+    req.on('end', () => { try { const b = chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : {}; req._body = b; resolve(b); } catch { resolve(null); } });
   });
 }
 function bearer(req) { const h = req.headers.authorization || ''; return h.startsWith('Bearer ') ? h.slice(7) : ''; }
@@ -557,7 +589,7 @@ async function wipeOrg(orgId) {
   for (let i = 0; i < ids.length; i++) for (let j = i + 1; j < ids.length; j++) convs.push(dmKey(ids[i], ids[j]));
   for (const [qid, q] of [...dispatchQueue]) if (q.orgId === orgId || ids.includes(q.from)) dispatchQueue.delete(qid);
   for (const [aid, a] of [...alerts]) if (a.orgId === orgId || ids.includes(a.userId)) alerts.delete(aid);
-  for (const id of ids) { revokeSessions(id); kick(id); online.delete(id); locations.delete(id); }
+  for (const id of ids) { revokeSessions(id); revokeDeviceKeys(id); kick(id); online.delete(id); locations.delete(id); }
   D().users = D().users.filter(u => u.orgId !== orgId);
   D().channels = D().channels.filter(c => c.orgId !== orgId);
   D().invites = (D().invites || []).filter(i => i.orgId !== orgId);
@@ -675,13 +707,26 @@ async function platformApi(req, res, p, method, me) {
   return json(res, 404, { error: 'not_found' });
 }
 
+// 稽核：管理與帳號相關的寫入操作，在成功回應（2xx）後記一筆「誰、何時、做了什麼」
+function auditHook(req, res, p) {
+  const d = auditDescribe(req.method, p); if (!d) return;
+  res.on('finish', () => {
+    if (res.statusCode >= 300) return;
+    const me = req._auditActor || userFromToken(bearer(req));
+    const actorOrg = me ? orgIdOf(me) : null;
+    audit.add({ id: 'g' + uid(8), ts: now(), orgId: d.orgId || actorOrg || null, actorId: me ? me.id : (req._auditActorId || null),
+      actorName: me ? me.displayName : (req._auditActorName || ''), actorRole: me ? me.role : null, action: d.action, target: d.target || null, detail: auditDetail(req._body) })
+      .catch(e => console.error('[audit]', e.message));
+  });
+}
 async function api(req, res, p, url) {
   const method = req.method;
+  auditHook(req, res, p);
   if (p === '/api/health') {
     // 健康檢查會被 Render 頻繁呼叫：不查資料庫（讓 Neon 閒置時能休眠、省免費額度），也不公開使用者／公司數量
-    return json(res, 200, { ok: true, storage: store.kind, maxTalkMs: MAX_TALK_MS, talkCooldownMs: TALK_COOLDOWN_MS, talkModes: TALK_MODES, storesAudio: false, serverStt: false, photoRetentionDays: PHOTO_RETENTION_MS / 864e5, photoQuotaBytes: PHOTO_QUOTA_BYTES, reportsRetentionDays: 90, callLogRetentionDays: CALLLOG_RETENTION_MS / 864e5, audioCodecs: Opus ? ['opus', 'pcm'] : ['pcm'], keepAlive: keepAliveInfo(), apns: Apns.enabled() });
+    return json(res, 200, { ok: true, storage: store.kind, maxTalkMs: MAX_TALK_MS, talkCooldownMs: TALK_COOLDOWN_MS, talkModes: TALK_MODES, storesAudio: false, serverStt: false, photoRetentionDays: PHOTO_RETENTION_MS / 864e5, photoQuotaBytes: PHOTO_QUOTA_BYTES, reportsRetentionDays: 90, callLogRetentionDays: CALLLOG_RETENTION_MS / 864e5, chatRetentionDays: CHAT_RETENTION_MS / 864e5, chatPerConvMax: CHAT_PER_CONV_MAX, photoOrgQuotaBytes: PHOTO_ORG_QUOTA_BYTES, auditRetentionDays: 180, audioCodecs: Opus ? ['opus', 'pcm'] : ['pcm'], keepAlive: keepAliveInfo(), apns: Apns.enabled() });
   }
-  if (await extra.publicApi(req, res, p, method)) return;
+  if ((await extra.publicApi(req, res, p, method)) !== false || res.headersSent) return;
   if (p === '/api/login/device' && method === 'POST') {
     // 刷臉／指紋登入：手機用生物辨識解開本機保存的裝置金鑰後送來；同一 IP 10 分鐘最多錯 20 次
     const b = await readBody(req); if (!b) return json(res, 400, { error: 'bad_request' });
@@ -740,6 +785,7 @@ async function api(req, res, p, url) {
   }
   const me = userFromToken(bearer(req));
   if (!me) return json(res, 401, { error: 'unauthorized', message: '請先登入' });
+  req._auditActor = me;
   if (p === '/api/logout' && method === 'POST') {
     // 登出：這次登入失效；若帶 deviceKeyId（或這次登入本來就是刷臉／指紋），那支手機的裝置金鑰也作廢
     const b = await readBody(req) || {};
@@ -769,7 +815,7 @@ async function api(req, res, p, url) {
   { const m = /^\/api\/me\/device-keys\/([A-Za-z0-9]{3,40})$/.exec(p);
     if (m && method === 'DELETE') { revokeDeviceKeys(me.id, m[1]); await store.save(); return json(res, 200, { ok: true }); } }
   if (p === '/api/me') return json(res, 200, { user: publicUser(me), channels: channelsFor(me), org: publicOrgFor(me) });
-  if (await extra.userApi(req, res, p, method, me, url)) return;
+  if ((await extra.userApi(req, res, p, method, me, url)) !== false || res.headersSent) return;
   if (p === '/api/me/password' && method === 'POST') {
     const b = await readBody(req); const raw = userById(me.id);
     const pwKey = 'pw:' + me.id;
@@ -799,6 +845,7 @@ async function api(req, res, p, url) {
     return json(res, 200, { messages: await media.listMessages(conv, { since, limit }) });
   }
   if (p === '/api/messages' && method === 'POST') {
+    if (httpLimited('msg:' + me.id, 3, 10)) return json(res, 429, { error: 'rate_limited', message: '傳送太快了，請稍等一下' });
     const b = await readBody(req, 8000); if (!b) return json(res, 400, { error: 'bad_request' });
     const conv = String(b.conv || '');
     if (!canAccess(me, conv)) return json(res, 403, { error: 'forbidden', message: '沒有這個對話的權限' });
@@ -814,6 +861,7 @@ async function api(req, res, p, url) {
     return json(res, 201, { message: msg });
   }
   if (p === '/api/photos' && method === 'POST') {
+    if (httpLimited('photo:' + me.id, 1 / 6, 5)) return json(res, 429, { error: 'rate_limited', message: '照片傳太快了，請稍等幾秒再傳' });
     const b = await readBody(req, 400000); if (!b) return json(res, 400, { error: 'bad_request', message: '請求太大或格式不對' });
     const conv = String(b.conv || '');
     if (!canAccess(me, conv)) return json(res, 403, { error: 'forbidden', message: '沒有這個對話的權限' });
@@ -823,11 +871,16 @@ async function api(req, res, p, url) {
     if (buf.length > PHOTO_MAX_BYTES) return json(res, 413, { error: 'too_large', message: '照片超過約 200KB，請再壓縮' });
     const mime = sniffMime(buf);
     if (!mime || !ALLOWED_MIME.has(mime)) return json(res, 400, { error: 'bad_type', message: '只接受 JPEG、WebP 或 PNG' });
+    // 照片空間：每家公司各自有額度，滿了只刪「自己公司」最舊的照片；全站總量滿了就暫停收照片，不會刪別家公司的
+    const photoOrg = orgIdOf(me) || '';
+    await media.evictOrgPhotos(photoOrg, buf.length);
+    const usage = await media.photoUsage();
+    if (usage.total + buf.length > PHOTO_QUOTA_BYTES) return json(res, 507, { error: 'storage_full', message: '伺服器照片空間已滿，請過幾天（舊照片 7 天後自動刪除）再傳' });
     const id = uid(8);
     const ts = now();
-    await media.addPhoto({ id, conv, mime, buf, ts });
+    await media.addPhoto({ id, conv, mime, buf, ts, orgId: photoOrg || null });
     const msg = { id: 'm' + uid(8), conv, from: me.id, fromName: me.displayName, kind: 'photo', photoId: id, mime, ts };
-    await media.addMessage(msg);
+    await media.addMessage(store.kind === 'postgres' ? msg : { ...msg, orgId: photoOrg || null });
     broadcastConv(conv, { t: 'chat', message: msg }, me.id);
     sendUser(me.id, { t: 'chat', message: msg });
     return json(res, 201, { message: msg });
@@ -850,6 +903,10 @@ async function api(req, res, p, url) {
       const h = req.headers;
       return json(res, 200, { ip: clientIp(req), trustedHops: require('./lib/client-ip').trustedHops(), xff: String(h['x-forwarded-for'] || ''), cfConnectingIp: String(h['cf-connecting-ip'] || ''), trueClientIp: String(h['true-client-ip'] || ''), xRealIp: String(h['x-real-ip'] || ''), remote: String(req.socket.remoteAddress || '') });
     }
+    if (p === '/api/platform/audit' && method === 'GET') {
+      const orgQ = url.searchParams.get('orgId');
+      return json(res, 200, { audit: await audit.list({ orgId: orgQ || undefined, limit: +url.searchParams.get('limit') || 200, since: +url.searchParams.get('since') || 0 }) });
+    }
     return await platformApi(req, res, p, method, me);
   }
 
@@ -862,6 +919,9 @@ async function api(req, res, p, url) {
   const seg = p.split('/').slice(3); // ['users', id?] ...
   const b = (method === 'POST' || method === 'PATCH' || method === 'PUT') ? await readBody(req) : {};
   if (b === null) return json(res, 400, { error: 'bad_request' });
+  if (seg[0] === 'audit' && method === 'GET') {
+    return json(res, 200, { audit: await audit.list({ orgId: scopeOrg.id, limit: +url.searchParams.get('limit') || 200, since: +url.searchParams.get('since') || 0 }) });
+  }
   const admExtra = await extra.adminExtra(req, res, seg, method, me, scopeOrg, b);
   if (admExtra !== false) return admExtra;
 
@@ -983,7 +1043,11 @@ const server = http.createServer(async (req, res) => {
       : (p === '/join' || p === '/join/') ? 'join.html'
       : p.slice(1);
     let f = path.normalize(path.join(PUB, rel));
-    if (!f.startsWith(PUB) || !fs.existsSync(f) || fs.statSync(f).isDirectory()) f = path.join(PUB, 'index.html');
+    if (!f.startsWith(PUB) || !fs.existsSync(f) || fs.statSync(f).isDirectory()) {
+      // 找不到的「檔案」（有副檔名，例如 .js .png）回 404，不再回首頁 HTML（避免被當成程式或圖片快取）
+      if (path.extname(p)) { res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store', ...securityHeaders(req) }); return res.end('Not found'); }
+      f = path.join(PUB, 'index.html');
+    }
     res.writeHead(200, { 'Content-Type': MIME[path.extname(f)] || 'application/octet-stream', 'Cache-Control': 'no-cache', ...securityHeaders(req) });
     fs.createReadStream(f).pipe(res);
   } catch (e) { console.error(e); if (!res.headersSent) json(res, 500, { error: 'server_error' }); }
@@ -991,8 +1055,14 @@ const server = http.createServer(async (req, res) => {
 
 // ---------- WebSocket ----------
 const wss = new WebSocketServer({ server, path: '/ws', maxPayload: 256 * 1024 });
-wss.on('connection', (ws) => {
+wss.on('connection', (ws, req) => {
   ws.isAlive = true; ws.on('pong', () => (ws.isAlive = true));
+  // 還沒登入的連線：同一來源位址同時最多 MAX_PREAUTH_PER_IP 條，避免有人開一大堆空連線
+  ws.ip = clientIp(req);
+  const pre = (preauthByIp.get(ws.ip) || 0) + 1;
+  if (pre > MAX_PREAUTH_PER_IP) { try { ws.close(4008, 'too_many_connections'); } catch {} return; }
+  preauthByIp.set(ws.ip, pre); ws.preauth = true;
+  const donePreauth = () => { if (!ws.preauth) return; ws.preauth = false; const n = (preauthByIp.get(ws.ip) || 1) - 1; if (n > 0) preauthByIp.set(ws.ip, n); else preauthByIp.delete(ws.ip); };
   ws.talking = null;
   ws.bucket = { t: 40, at: now() }; ws.chatBucket = { t: 10, at: now() }; ws.alertBucket = { t: 3, at: now() };
   let me = null;
@@ -1033,11 +1103,17 @@ wss.on('connection', (ws) => {
     if (m.t === 'hello') {
       const u = userFromToken(m.token);
       if (!u) { send(ws, { t: 'auth_failed', reason: 'invalid_token' }); return ws.close(4001, 'auth'); }
-      clearTimeout(authTimer);
+      clearTimeout(authTimer); donePreauth();
       me = u; ws.userId = u.id;
       let o = online.get(u.id); if (!o) { o = { sockets: new Set(), channel: null, listen: new Set(), orgId: orgIdOf(u) }; online.set(u.id, o); }
       o.orgId = orgIdOf(u);
       o.sockets.add(ws);
+      // 每個帳號最多 MAX_SOCKETS_PER_USER 條連線：超過就關掉最舊的（通常是斷線沒關乾淨的舊連線）
+      while (o.sockets.size > MAX_SOCKETS_PER_USER) {
+        const oldest = o.sockets.values().next().value; if (!oldest || oldest === ws) break;
+        o.sockets.delete(oldest); send(oldest, { t: 'error', code: 'too_many_connections', msg: '這個帳號在太多地方同時登入，已關閉最舊的連線' });
+        try { oldest.close(4009, 'too_many_connections'); } catch {}
+      }
       const want = (m.resume && m.resume.channel) || u.lastChannel;
       if (!o.channel && want && canAccess(u, want) && roleIn(u, chById(want))) o.channel = want;
       send(ws, { t: 'welcome', user: publicUser(u), org: publicOrgFor(u), channels: channelsFor(u), dms: dmSummaries(u.id), online: onlineList(u), alerts: alertsVisibleTo(u), roles: CH_ROLES, queue: isDispatcher(u) ? queueView(orgIdOf(u)) : [], dispatchers: isDispatcher(u) ? dispatchersOnline(u) : [], serverTime: now(), resumedChannel: o.channel || null, audio: negotiateAudio(ws, m.audio) });
@@ -1130,6 +1206,8 @@ wss.on('connection', (ws) => {
       case 'alert_resolve': {
         const a = alerts.get(m.id);
         if (!a) return send(ws, { t: 'error', code: 'no_alert', msg: '警報已結束' });
+        // 只能解除自己公司的警報（發送者本人除外）
+        if (a.userId !== me.id && a.orgId && a.orgId !== orgIdOf(me)) return send(ws, { t: 'error', code: 'no_alert', msg: '警報已結束' });
         if (me.role !== 'admin' && me.role !== 'org_admin' && me.role !== 'dispatcher' && a.userId !== me.id) return send(ws, { t: 'error', code: 'forbidden', msg: '只有管理員、調度員或發送者可以解除警報' });
         endAlert(a, me); break;
       }
@@ -1236,7 +1314,7 @@ wss.on('connection', (ws) => {
   });
 
   ws.on('close', () => {
-    clearTimeout(authTimer);
+    clearTimeout(authTimer); donePreauth();
     if (ws.talking) { const f = floors.get(ws.talking); if (f && f.ws === ws) endFloor(ws.talking, 'disconnect'); }
     if (!me) return;
     const o = online.get(me.id); if (!o) return;
@@ -1268,14 +1346,21 @@ setInterval(() => {
   await media.init();
   await reports.init();
   await callLog.init();
+  await audit.init();
   ensureLobbies();
+  // 清掉過期的登入、以及已不存在帳號的登入與裝置金鑰
+  { const ids = new Set(D().users.map(u => u.id)); let n = 0;
+    for (const [k, s] of Object.entries(D().sessions)) if (s.exp < now() || !ids.has(s.userId)) { delete D().sessions[k]; n++; }
+    for (const [k, v] of Object.entries(deviceKeys())) if (v.exp < now() || !ids.has(v.userId)) { delete deviceKeys()[k]; n++; }
+    if (n) console.log('[sessions] 清掉過期／孤兒登入', n); }
   await seedAdmin();
   await store.save();
   const runClean = () => Promise.all([
     media.cleanup({ validUserIds: D().users.map(u => u.id).concat(['deleted']) }),
     reports.cleanup(),
-    callLog.cleanup()
-  ]).then(([m, r, c]) => console.log('[cleanup] media', m, 'reports', r, 'calls', c)).catch(e => console.error('[cleanup]', e.message));
+    callLog.cleanup(),
+    audit.cleanup()
+  ]).then(([m, r, c, a]) => console.log('[cleanup] media', m, 'reports', r, 'calls', c, 'audit', a)).catch(e => console.error('[cleanup]', e.message));
   runClean();
   setInterval(runClean, 3600e3);
   setInterval(() => {
