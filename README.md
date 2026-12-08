@@ -100,7 +100,7 @@ Geelo（中文名：吉洛）是對標 Zello 的即時對講網頁應用，行�
 - 邀請預設 7 天、10 次（最長 30 天、最多 1000 次）；邀請連結格式為 `/join#code=…`（邀請碼不會出現在伺服器紀錄）。
 
 ### 免費方案限制（重要）
-- **Web Service 閒置 15 分鐘會休眠**，下一個人打開要等約 1 分鐘喚醒；每月 750 免費小時、頻寬有上限。台北時間 01:00–06:00 由 GitHub Actions（`.github/workflows/keepalive.yml`）與伺服器自己的保持喚醒機制維持在線。
+- **Web Service 閒置 15 分鐘會休眠**，下一個人打開要等約 1 分鐘喚醒；每月 750 免費小時、頻寬有上限。台北時間 01:00–06:00 由 Cloudflare Worker Cron「geelo-keepalive」（`tools/keepalive-worker`，免費方案）每 10 分鐘叫醒，GitHub Actions（`.github/workflows/keepalive.yml`）只當備援；伺服器醒著時也會自己每 10 分鐘保持在線。
 - Neon free：容量 0.5GB、閒置會自動暫停（第一次查詢稍慢）。
 - 推送到 GitHub 後 **Render 不會自動部署**（Render 帳號沒有連結 GitHub），需在 Render 後台或用 Render API／MCP 的「deploy」手動部署。
 - 每次推送會跑 GitHub Actions 的 CI（`.github/workflows/ci.yml`）：`npm audit` ＋ 單元測試 ＋ 端對端測試。
