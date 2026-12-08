@@ -9,10 +9,10 @@ async function ping() {
   for (let i = 1; i <= 2; i++) {
     try {
       const r = await fetch(URL, { signal: AbortSignal.timeout(75000), headers: { 'user-agent': 'geelo-keepalive-cf' } });
-      console.log(`try ${i}: HTTP ${r.status}`);
+      console.log('try ' + i + ': HTTP ' + r.status);
       if (r.ok) return true;
     } catch (e) {
-      console.log(`try ${i}: ${e && e.message}`);
+      console.log('try ' + i + ': ' + (e && e.message));
     }
   }
   return false;
