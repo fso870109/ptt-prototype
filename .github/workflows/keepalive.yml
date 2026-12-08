@@ -1,12 +1,13 @@
 # 營業時間叫醒 Geelo 伺服器（免費：公開 repo 的 GitHub Actions 不計費）
 # 台灣時間 01:00–05:59 每 10 分鐘一次 = UTC 前一天 17:00–21:59（Frank 2026-11-30 決定只在 01–06 點醒著）。
-# 注意：GitHub 排程常延遲甚至丟掉（2026-12-08 實測整晚只跑一次、還晚到 07:06）；要穩定叫醒請改用外部排程（如 Cloudflare Worker Cron，需 Frank 決定）；repo 60 天沒有任何活動時 GitHub 會自動停用排程，需要到 Actions 頁面按「Enable」。
-# 伺服器本身也會在同一時段每 10 分鐘戳自己一次（lib/keepalive.js），這裡是第二道保險、負責清晨第一次叫醒。
+# 主要叫醒來源：Cloudflare Worker Cron「geelo-keepalive」（tools/keepalive-worker，cron */10 17-21 * * *，免費）。
+# 這個 GitHub 排程只當備援：常延遲甚至丟掉（2026-12-08 實測整晚只跑一次、還晚到 07:06）；repo 60 天沒有任何活動時 GitHub 會自動停用排程，需要到 Actions 頁面按「Enable」。
+# 伺服器醒著時也會在同一時段每 10 分鐘戳自己一次（lib/keepalive.js）；睡著時要靠外面叫醒。
 name: keepalive
 on:
   schedule:
-    # 避開整點/整十分（GitHub 在這些時間最常延遲或丟掉排程），並從 00:07 起多試幾次
-    - cron: '7,17,27,37,47,57 16-21 * * *'
+    # 只在台灣 01:00–05:59（UTC 17–21），不在 00 點就叫醒，避免多吃 Render 免費時數；錯開 Cloudflare 的整十分
+    - cron: '5,15,25,35,45,55 17-21 * * *'
   workflow_dispatch: {}
 permissions: {}
 jobs:
