@@ -158,9 +158,17 @@ async function seedAdmin() {
 }
 
 // ---------- Session ----------
+// 每個帳號最多保留最新 MAX_SESSIONS_PER_USER 個登入（舊手機、沒登出的瀏覽器會自動被擠掉，不會無限累積）
+const MAX_SESSIONS_PER_USER = 30;
+function trimSessions(userId) {
+  const mine = Object.entries(D().sessions).filter(([, s]) => s.userId === userId).sort((a, b) => (b[1].createdAt || 0) - (a[1].createdAt || 0));
+  let n = 0; for (const [k] of mine.slice(MAX_SESSIONS_PER_USER)) { delete D().sessions[k]; n++; }
+  return n;
+}
 async function createSession(u, orgId, extra) {
   const token = A.newToken();
   D().sessions[A.sha256(token)] = { userId: u.id, orgId: orgId || null, exp: now() + SESSION_DAYS * 864e5, createdAt: now(), ...(extra || {}) };
+  trimSessions(u.id);
   await store.save();
   return token;
 }
@@ -1357,6 +1365,7 @@ setInterval(() => {
   { const ids = new Set(D().users.map(u => u.id)); let n = 0;
     for (const [k, s] of Object.entries(D().sessions)) if (s.exp < now() || !ids.has(s.userId)) { delete D().sessions[k]; n++; }
     for (const [k, v] of Object.entries(deviceKeys())) if (v.exp < now() || !ids.has(v.userId)) { delete deviceKeys()[k]; n++; }
+    for (const id of ids) n += trimSessions(id);
     if (n) console.log('[sessions] 清掉過期／孤兒登入', n); }
   await seedAdmin();
   await store.save();
