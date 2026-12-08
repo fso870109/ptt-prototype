@@ -109,12 +109,11 @@ const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR
     ok('刪除帳號後，他建立的邀請不能再用', before.status === 200 && dd.status === 200 && after.status !== 200 && reg.status !== 201, `${before.status}/${dd.status}/${after.status}/${reg.status}`);
 
     // ===== 頻率限制：文字訊息、照片 =====
-    const codes = [];
-    for (let i = 0; i < 14; i++) codes.push((await http('POST', '/api/messages', { conv: CH, text: '限速測試 ' + i }, tMem)).status);
-    ok('文字訊息傳太快會被擋（429）', codes.slice(0, 8).every(c => c === 201 || c === 200) && codes.includes(429), codes.join(','));
-    const pc = [];
-    for (let i = 0; i < 7; i++) pc.push((await http('POST', '/api/photos', { conv: CH, data: PNG }, tSup)).status);
-    ok('照片傳太快會被擋（429）', pc.slice(0, 4).every(c => c === 201 || c === 200) && pc.includes(429), pc.join(','));
+    // 同時送出（雲端每個請求要幾百毫秒，一則一則送會剛好跟上補充速度）
+    const codes = (await Promise.all(Array.from({ length: 14 }, (_, i) => http('POST', '/api/messages', { conv: CH, text: '限速測試 ' + i }, tMem)))).map(r => r.status);
+    ok('文字訊息傳太快會被擋（429）', codes.filter(c => c === 201).length >= 8 && codes.includes(429), codes.join(','));
+    const pc = (await Promise.all(Array.from({ length: 7 }, () => http('POST', '/api/photos', { conv: CH, data: PNG }, tSup)))).map(r => r.status);
+    ok('照片傳太快會被擋（429）', pc.filter(c => c === 201).length >= 4 && pc.includes(429), pc.join(','));
     // ===== 聊天紀錄：沒有 since 時拿「最新」幾則 =====
     const lst = await http('GET', `/api/messages?conv=${encodeURIComponent(CH)}&limit=3`, null, tSup);
     const texts = ((lst.body && lst.body.messages) || []).filter(m => m.kind !== 'photo').map(m => m.text);
@@ -124,16 +123,20 @@ const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR
     // ===== 每個帳號同時最多 5 條連線 =====
     const many = [];
     for (let i = 0; i < 7; i++) { const c = await client(tMem, 'm' + i); many.push(c); socks.push(c); }
-    await sleep(600);
-    const closed = many.filter(c => c.closed === 4009).length, alive = many.filter(c => c.closed === null).length;
+    // 經過雲端代理時關閉代碼可能變成 1006（伺服器 1.5 秒後直接切斷），所以看「收到提示＋被關閉」
+    const kicked = (c) => c.closed !== null && (c.closed === 4009 || c.msgs.some(m => m.code === 'too_many_connections'));
+    for (let t = 0; t < 50 && many.filter(kicked).length < 2; t++) await sleep(100);
+    console.log('  連線狀態', many.map(c => c.closed === null ? 'open' : c.closed).join(','), many.map(c => c.msgs.some(m => m.t === 'welcome') ? 'W' : '-').join(''));
+    const closed = many.filter(kicked).length, alive = many.filter(c => c.closed === null).length;
     ok('同一帳號超過 5 條連線時，關掉最舊的', closed === 2 && alive === 5 && many[0].msgs.some(m => m.code === 'too_many_connections'), `closed=${closed} alive=${alive}`);
     for (const c of many) try { c.ws.close(); } catch {}
     // ===== 還沒登入的空連線：同一位址最多 20 條 =====
     if (TEST_SECRET) {
       const pre = [];
       for (let i = 0; i < 23; i++) { const c = await client(null, 'pre' + i, ipHdr(RUN_IP.replace(/\.\d+$/, '.250'))); pre.push(c); socks.push(c); }
-      await sleep(500);
-      const rej = pre.filter(c => c.closed === 4008).length;
+      for (let t = 0; t < 40 && pre.filter(c => c.closed !== null).length < 3; t++) await sleep(100);
+      console.log('  空連線', pre.map(c => c.closed === null ? 'o' : c.closed).join(','));
+      const rej = pre.filter(c => c.closed !== null).length;
       ok('同一位址太多還沒登入的空連線會被拒絕', rej >= 3, 'rejected=' + rej);
       for (const c of pre) try { c.ws.close(); } catch {}
       await sleep(300);

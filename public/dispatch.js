@@ -75,7 +75,7 @@
     setConn(false, '連線中…');
     ws = new WebSocket(WS_PATH); ws.binaryType = 'arraybuffer';
     ws.onopen = () => { setConn(true, '已連線'); send({ t: 'hello', token }); clearInterval(pingTimer); pingTimer = setInterval(() => send({ t: 'ping' }), 20000); };
-    ws.onclose = (ev) => { const many = ev && ev.code === 4009; setConn(false, many ? '這個帳號在太多地方同時登入，1 分鐘後再連' : '已斷線'); clearInterval(pingTimer); clearTimeout(wsTimer); wsTimer = setTimeout(connect, many ? 60000 : 1500); };
+    ws.onclose = (ev) => { const many = (ev && ev.code === 4009) || ws.tooMany; setConn(false, many ? '這個帳號在太多地方同時登入，1 分鐘後再連' : '已斷線'); clearInterval(pingTimer); clearTimeout(wsTimer); wsTimer = setTimeout(connect, many ? 60000 : 1500); };
     ws.onerror = () => {};
     ws.onmessage = (ev) => {
       if (typeof ev.data !== 'string') { onAudio(ev.data); return; }
@@ -103,7 +103,7 @@
           renderHeld(); renderQueue(); updateTarget(); break;
         case 'dispatch_done': held = null; selected = null; renderHeld(); renderQueue(); updateTarget(); break;
         case 'caption': showCaptionLive(m); break;
-        case 'error': toast(m.msg || m.code); break;
+        case 'error': if (m.code === 'too_many_connections') ws.tooMany = true; toast(m.msg || m.code); break;
         case 'loc': upsertLoc(m.loc); break;
         case 'locs': (m.locs || []).forEach(upsertLoc); break;
         case 'loc_remove': dropLoc(m.id); break;

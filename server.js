@@ -1054,19 +1054,24 @@ const server = http.createServer(async (req, res) => {
 });
 
 // ---------- WebSocket ----------
+// 關閉 WebSocket：先送關閉代碼；Render／Cloudflare 的代理有時不轉送關閉訊框，1.5 秒後直接切斷連線
+function closeWs(ws, code, reason) {
+  try { ws.close(code, reason); } catch {}
+  const t = setTimeout(() => { try { if (ws.readyState !== 3) ws.terminate(); } catch {} }, 1500); if (t.unref) t.unref();
+}
 const wss = new WebSocketServer({ server, path: '/ws', maxPayload: 256 * 1024 });
 wss.on('connection', (ws, req) => {
   ws.isAlive = true; ws.on('pong', () => (ws.isAlive = true));
   // 還沒登入的連線：同一來源位址同時最多 MAX_PREAUTH_PER_IP 條，避免有人開一大堆空連線
   ws.ip = clientIp(req);
   const pre = (preauthByIp.get(ws.ip) || 0) + 1;
-  if (pre > MAX_PREAUTH_PER_IP) { try { ws.close(4008, 'too_many_connections'); } catch {} return; }
+  if (pre > MAX_PREAUTH_PER_IP) { closeWs(ws, 4008, 'too_many_connections'); return; }
   preauthByIp.set(ws.ip, pre); ws.preauth = true;
   const donePreauth = () => { if (!ws.preauth) return; ws.preauth = false; const n = (preauthByIp.get(ws.ip) || 1) - 1; if (n > 0) preauthByIp.set(ws.ip, n); else preauthByIp.delete(ws.ip); };
   ws.talking = null;
   ws.bucket = { t: 40, at: now() }; ws.chatBucket = { t: 10, at: now() }; ws.alertBucket = { t: 3, at: now() };
   let me = null;
-  const authTimer = setTimeout(() => { if (!me) ws.close(4001, 'auth_timeout'); }, 10000);
+  const authTimer = setTimeout(() => { if (!me) closeWs(ws, 4001, 'auth_timeout'); }, 10000);
 
   ws.on('message', (data, isBinary) => {
     if (ws.revoked) return;
@@ -1095,14 +1100,14 @@ wss.on('connection', (ws, req) => {
       return;
     }
     // 控制訊息限速：每條連線每秒平均 20 則（可短暫衝到 40）；文字／警報另有更嚴的限制
-    if (!takeToken(ws.bucket, 20, 40)) { ws.flood = (ws.flood || 0) + 1; if (ws.flood > 200) ws.close(4008, 'rate_limited'); return; }
+    if (!takeToken(ws.bucket, 20, 40)) { ws.flood = (ws.flood || 0) + 1; if (ws.flood > 200) closeWs(ws, 4008, 'rate_limited'); return; }
     let m; try { m = JSON.parse(data.toString()); } catch { return; }
     if (!m || typeof m !== 'object') return;
     if ((m.t === 'chat' || m.t === 'caption') && !takeToken(ws.chatBucket, 3, 10)) return send(ws, { t: 'error', code: 'rate_limited', msg: '傳送太快了，請稍等一下' });
     if (m.t === 'alert_start' && !takeToken(ws.alertBucket, 0.5, 3)) return;
     if (m.t === 'hello') {
       const u = userFromToken(m.token);
-      if (!u) { send(ws, { t: 'auth_failed', reason: 'invalid_token' }); return ws.close(4001, 'auth'); }
+      if (!u) { send(ws, { t: 'auth_failed', reason: 'invalid_token' }); return closeWs(ws, 4001, 'auth'); }
       clearTimeout(authTimer); donePreauth();
       me = u; ws.userId = u.id;
       let o = online.get(u.id); if (!o) { o = { sockets: new Set(), channel: null, listen: new Set(), orgId: orgIdOf(u) }; online.set(u.id, o); }
@@ -1112,7 +1117,7 @@ wss.on('connection', (ws, req) => {
       while (o.sockets.size > MAX_SOCKETS_PER_USER) {
         const oldest = o.sockets.values().next().value; if (!oldest || oldest === ws) break;
         o.sockets.delete(oldest); send(oldest, { t: 'error', code: 'too_many_connections', msg: '這個帳號在太多地方同時登入，已關閉最舊的連線' });
-        try { oldest.close(4009, 'too_many_connections'); } catch {}
+        closeWs(oldest, 4009, 'too_many_connections');
       }
       const want = (m.resume && m.resume.channel) || u.lastChannel;
       if (!o.channel && want && canAccess(u, want) && roleIn(u, chById(want))) o.channel = want;
@@ -1126,8 +1131,8 @@ wss.on('connection', (ws, req) => {
     {
       const raw = userById(me.id);
       const scope = orgIdOf(me);
-      if (!raw || raw.disabled) { send(ws, { t: 'auth_failed', reason: 'revoked' }); return ws.close(4003, 'revoked'); }
-      if (raw.role !== 'admin' && !orgUsable(orgById(raw.orgId))) { send(ws, { t: 'auth_failed', reason: 'org_inactive' }); return ws.close(4003, 'org_inactive'); }
+      if (!raw || raw.disabled) { send(ws, { t: 'auth_failed', reason: 'revoked' }); return closeWs(ws, 4003, 'revoked'); }
+      if (raw.role !== 'admin' && !orgUsable(orgById(raw.orgId))) { send(ws, { t: 'auth_failed', reason: 'org_inactive' }); return closeWs(ws, 4003, 'org_inactive'); }
       me = raw.role === 'admin' ? bindUser(raw, scope) : raw;
     }
     const o = online.get(me.id);

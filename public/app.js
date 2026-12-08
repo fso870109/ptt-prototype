@@ -689,7 +689,7 @@ function connect() {
     EventLog.add('ws', 'close code=' + ev.code);
     if (ev.code === 4001 || ev.code === 4003 || S.authFailed) { S.authFailed = false; setConn('off', '請重新登入'); return; }
     // 同一帳號同時太多連線，伺服器關掉了這條：不要馬上重連（不然會和其他裝置互踢），一分鐘後再試
-    if (ev.code === 4009) { setConn('off', '這個帳號在太多地方同時登入，這個畫面先暫停，1 分鐘後再連'); connect.timer = setTimeout(connect, 60000); return; }
+    if (ev.code === 4009 || S.tooMany) { S.tooMany = false; setConn('off', '這個帳號在太多地方同時登入，這個畫面先暫停，1 分鐘後再連'); connect.timer = setTimeout(connect, 60000); return; }
     const d = retryDelay();
     setConn('off', `已斷線，${Math.round(d / 1000)} 秒後重連`);
     connect.timer = setTimeout(connect, d);
@@ -878,7 +878,7 @@ function handle(m) {
       $('#callDispatch').disabled = false;
       toast('與調度台的通話已結束');
       break;
-    case 'error': toast(m.msg); break;
+    case 'error': if (m.code === 'too_many_connections') S.tooMany = true; toast(m.msg); break;
   }
 }
 function nameById(id) { const u = S.online.find(x => x.id === id) || S.members.find(x => x.id === id); return u ? u.name : '某人'; }
