@@ -123,21 +123,27 @@ const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR
     // ===== 每個帳號同時最多 5 條連線 =====
     const many = [];
     for (let i = 0; i < 7; i++) { const c = await client(tMem, 'm' + i); many.push(c); socks.push(c); }
-    // 經過雲端代理時關閉代碼可能變成 1006（伺服器 1.5 秒後直接切斷），所以看「收到提示＋被關閉」
-    const kicked = (c) => c.closed !== null && (c.closed === 4009 || c.msgs.some(m => m.code === 'too_many_connections'));
+    // 經過雲端代理（Render／Cloudflare）時，伺服器切斷後用戶端那一側可能看不到關閉，所以看「收到 too_many_connections 提示」
+    const kicked = (c) => c.closed === 4009 || c.msgs.some(m => m.code === 'too_many_connections');
     for (let t = 0; t < 50 && many.filter(kicked).length < 2; t++) await sleep(100);
     console.log('  連線狀態', many.map(c => c.closed === null ? 'open' : c.closed).join(','), many.map(c => c.msgs.some(m => m.t === 'welcome') ? 'W' : '-').join(''));
-    const closed = many.filter(kicked).length, alive = many.filter(c => c.closed === null).length;
-    ok('同一帳號超過 5 條連線時，關掉最舊的', closed === 2 && alive === 5 && many[0].msgs.some(m => m.code === 'too_many_connections'), `closed=${closed} alive=${alive}`);
+    const closed = many.filter(kicked).length, alive = many.length - closed;
+    ok('同一帳號超過 5 條連線時，關掉最舊的', closed === 2 && alive === 5 && kicked(many[0]) && kicked(many[1]), `closed=${closed} alive=${alive}`);
     for (const c of many) try { c.ws.close(); } catch {}
     // ===== 還沒登入的空連線：同一位址最多 20 條 =====
     if (TEST_SECRET) {
       const pre = [];
-      for (let i = 0; i < 23; i++) { const c = await client(null, 'pre' + i, ipHdr(RUN_IP.replace(/\.\d+$/, '.250'))); pre.push(c); socks.push(c); }
-      for (let t = 0; t < 40 && pre.filter(c => c.closed !== null).length < 3; t++) await sleep(100);
-      console.log('  空連線', pre.map(c => c.closed === null ? 'o' : c.closed).join(','));
-      const rej = pre.filter(c => c.closed !== null).length;
-      ok('同一位址太多還沒登入的空連線會被拒絕', rej >= 3, 'rejected=' + rej);
+      // 同時開（一條一條開的話，雲端延遲讓最早的連線先因 10 秒沒登入被關掉）
+      pre.push(...await Promise.all(Array.from({ length: 23 }, (_, i) => client(null, 'pre' + i, ipHdr(RUN_IP.replace(/\.\d+$/, '.250'))))));
+      socks.push(...pre);
+      await sleep(800);
+      // 被拒絕的連線：伺服器已關閉，送 hello 也不會有回應（經過雲端代理時用戶端不一定看得到關閉）
+      for (const c of pre) { try { c.send({ t: 'hello', token: tMem }); } catch {} }
+      await sleep(3000);
+      const rej = pre.filter(c => c.closed !== null || !c.msgs.some(m => m.t === 'welcome')).length;
+      const welcomed = pre.length - rej;
+      console.log('  空連線', pre.map(c => c.closed !== null ? c.closed : (c.msgs.some(m => m.t === 'welcome') ? 'W' : 'x')).join(','));
+      ok('同一位址太多還沒登入的空連線會被拒絕（最多 20 條）', rej >= 3 && welcomed <= 20, 'rejected=' + rej);
       for (const c of pre) try { c.ws.close(); } catch {}
       await sleep(300);
     }
