@@ -248,7 +248,10 @@ button.link{min-height:0;font-size:19px;font-weight:600}
 
 /* 上方狀態列與分頁 */
 .topbar{background:var(--card);border-bottom:1px solid var(--line);padding:12px 16px;min-height:56px}
-.conn{font-size:18px;font-weight:600}
+.topbar{gap:10px}
+.conn{font-size:18px;font-weight:600;flex:1;min-width:0}
+#connText{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.me{white-space:nowrap;flex:none}
 .dot{width:14px;height:14px}.dot.on{background:#4CAF50;box-shadow:0 0 0 4px rgba(76,175,80,.2)}.dot.off{background:#E53935}
 .me{font-size:18px;font-weight:600}
 .me .link{font-size:18px}
