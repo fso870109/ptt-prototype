@@ -4,14 +4,14 @@
     try { return window.matchMedia('(prefers-color-scheme: dark)').matches; } catch (e) { return true; }
   }
   function apply(mode) {
-    var m = mode || localStorage.getItem(KEY) || 'system';
+    var m = mode || localStorage.getItem(KEY) || 'light';
     document.documentElement.dataset.theme = m;
     var dark = m === 'dark' || (m !== 'light' && preferDark());
     var meta = document.querySelector('meta[name="theme-color"]');
-    if (meta) meta.content = dark ? '#0f172a' : '#f8fafc';
+    if (meta) meta.content = dark ? '#0f172a' : '#F6F8FC';
   }
   window.PttTheme = {
-    get: function () { return localStorage.getItem(KEY) || 'system'; },
+    get: function () { return localStorage.getItem(KEY) || 'light'; },
     set: function (mode) { localStorage.setItem(KEY, mode); apply(mode); },
     apply: apply
   };

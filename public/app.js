@@ -927,12 +927,12 @@ function renderChannels() {
   const c = S.channels.find(x => x.id === S.channel); if (c && S.target && S.target.type === 'channel' && S.target.name !== c.name) { S.target.name = c.name; renderTarget(); }
 }
 function renderMembers() {
-  $('#memberList').innerHTML = S.members.map(u => `<li data-uid="${esc(u.id)}" data-name="${esc(u.name)}"><span>🟢 ${esc(u.name)}${u.id === S.myId ? '（你）' : ''} <span class="role-badge ${u.role}">${ROLE_LABEL[u.role] || ''}</span></span>${u.id === S.myId ? '' : '<span class="meta">私人對講 ›</span>'}</li>`).join('') || '<li class="muted">（沒有人）</li>';
+  $('#memberList').innerHTML = S.members.map(u => `<li data-uid="${esc(u.id)}" data-name="${esc(u.name)}"><span><span class="av on"></span>${esc(u.name)}${u.id === S.myId ? '（你）' : ''} <span class="role-badge ${u.role}">${ROLE_LABEL[u.role] || ''}</span></span>${u.id === S.myId ? '' : '<span class="meta">私人對講 ›</span>'}</li>`).join('') || '<li class="muted">（沒有人）</li>';
 }
 function renderOthers() {
   const ids = new Set(S.members.map(u => u.id));
   const others = S.online.filter(u => !ids.has(u.id) && u.id !== S.myId);
-  $('#otherList').innerHTML = others.map(u => `<li data-uid="${esc(u.id)}" data-name="${esc(u.name)}"><span>🟢 ${esc(u.name)}</span><span class="meta">私人對講 ›</span></li>`).join('') || '<li class="muted">（沒有）</li>';
+  $('#otherList').innerHTML = others.map(u => `<li data-uid="${esc(u.id)}" data-name="${esc(u.name)}"><span><span class="av on"></span>${esc(u.name)}</span><span class="meta">私人對講 ›</span></li>`).join('') || '<li class="muted">（沒有）</li>';
 }
 function upsertDm(conv, lt) {
   const peerId = conv.slice(3).split(':').find(x => x !== S.myId) || S.myId;
@@ -944,7 +944,7 @@ function upsertDm(conv, lt) {
 }
 function renderDms() {
   S.dms.sort((a, b) => b.last - a.last);
-  $('#dmList').innerHTML = S.dms.map(d => { if (d.lastTalk) S.lastTalk[d.conv] = d.lastTalk; return `<li data-uid="${esc(d.peerId)}" data-name="${esc(d.peerName)}"><span>🔒 ${esc(d.peerName)}</span><span class="meta">最近 ${fmtTime(d.last)}</span></li>`; }).join('') || '<li class="muted">還沒有私人對講。到「成員」點一個人即可開始。</li>';
+  $('#dmList').innerHTML = S.dms.map(d => { if (d.lastTalk) S.lastTalk[d.conv] = d.lastTalk; return `<li data-uid="${esc(d.peerId)}" data-name="${esc(d.peerName)}"><span><span class="av"></span>${esc(d.peerName)}</span><span class="meta">最近 ${fmtTime(d.last)}</span></li>`; }).join('') || '<li class="muted">還沒有私人對講。到「成員」點一個人即可開始。</li>';
 }
 function openDm(peerId, peerName) {
   if (peerId === S.myId) return;

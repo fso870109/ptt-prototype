@@ -1,23 +1,25 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024"><defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#0A3BCB"/><stop offset=".55" stop-color="#0077DD"/><stop offset="1" stop-color="#00DDFF"/></linearGradient></defs><rect width="1024" height="1024" fill="url(#bg)"/><g transform="translate(512 512) scale(0.95) translate(-545 -498)">
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#001E80"/>
-      <stop offset="35%" stop-color="#0048C8"/>
-      <stop offset="70%" stop-color="#0090EE"/>
-      <stop offset="100%" stop-color="#00C6FF"/>
-    </linearGradient>
-    <filter id="sh" x="-25%" y="-25%" width="150%" height="150%">
-      <feDropShadow dx="8" dy="18" stdDeviation="13" flood-color="#00122E" flood-opacity="0.46"/>
-    </filter>
+    <mask id="c1" maskUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024">
+      <rect x="-200" y="-200" width="1400" height="1400" fill="#fff"/>
+      <rect x="300" y="392" width="296" height="214" rx="46" fill="#000"/>
+      <circle cx="448" cy="742" r="98" fill="#000"/>
+    </mask>
   </defs>
-  <rect width="1024" height="1024" rx="224.86" fill="url(#bg)"/>
-  <g filter="url(#sh)">
-    <path d="M 618.42,427.88 A 209.02,209.02 0 1 0 627.51,514.32" fill="none" stroke="#FFFFFF" stroke-width="92.90" stroke-linecap="butt" stroke-linejoin="round"/>
-    <circle cx="618.42" cy="427.88" r="46.45" fill="#FFFFFF"/>
-    <circle cx="420.16" cy="540.50" r="38.00" fill="#FFFFFF"/>
-    <rect x="420.16" y="502.50" width="205.86" height="76.01" fill="#FFFFFF"/>
-    <path d="M 717.93,423.60 A 306.14,306.14 0 0 1 703.48,607.15" fill="none" stroke="#D5F7FF" stroke-width="40.12" stroke-linecap="round"/>
-    <path d="M 783.69,359.96 A 387.43,387.43 0 0 1 761.71,674.36" fill="none" stroke="#D5F7FF" stroke-width="40.12" stroke-linecap="round"/>
-    <path d="M 857.10,333.24 A 465.55,465.55 0 0 1 822.81,725.25" fill="none" stroke="#D5F7FF" stroke-width="40.12" stroke-linecap="round"/>
+  <g fill="none" stroke="#B8F3FF" stroke-width="58" stroke-linecap="round" transform="rotate(-14 600 430)">
+    <path d="M 672 335 A 125 125 0 0 1 672 525"/>
+    <path d="M 740 255 A 235 235 0 0 1 740 605"/>
+    <path d="M 810 175 A 345 345 0 0 1 810 685"/>
   </g>
-</svg>
+  <g transform="rotate(-17 448 590)" fill="#fff">
+    <rect x="256" y="318" width="384" height="540" rx="88" mask="url(#c1)"/>
+    <rect x="262" y="110" width="84" height="240" rx="42"/>
+    <rect x="404" y="262" width="104" height="76" rx="26"/>
+    <rect x="196" y="452" width="40" height="160" rx="20"/>
+    <rect x="340" y="428" width="216" height="36" rx="18"/>
+    <rect x="340" y="481" width="216" height="36" rx="18"/>
+    <rect x="340" y="534" width="216" height="36" rx="18"/>
+    <rect x="428" y="676" width="40" height="80" rx="20"/>
+    <path d="M 402 726 a 46 46 0 0 0 92 0" fill="none" stroke="#fff" stroke-width="13" stroke-linecap="round"/>
+    <path d="M 448 772 v 24 M 420 800 h 56" fill="none" stroke="#fff" stroke-width="13" stroke-linecap="round"/>
+  </g></g></svg>
