@@ -353,3 +353,89 @@ button.primary.settings-btn::after{display:none}
 .alert-btn{font-size:21px;min-height:60px}
 .modal-card textarea{font-size:19px}
 .toast{font-size:19px;font-weight:600;border-radius:14px;box-shadow:0 8px 24px rgba(0,0,0,.18);pointer-events:none;bottom:calc(16px + env(safe-area-inset-bottom))}
+
+/* ===== 2026-12-17 字級調整：改成一般 App 的精緻大小（大字模式仍可在設定開啟） ===== */
+html,body{font-size:16px;line-height:1.45;font-weight:400}
+b,strong,h1,h2,h3{font-weight:600}
+
+/* 共用控制項 */
+input,select,textarea{font-size:16px;min-height:46px;padding:10px 14px;border-radius:12px;border-width:1px}
+button{font-size:15px;min-height:42px;padding:9px 14px;border-radius:12px;font-weight:600}
+button.primary{min-height:48px;font-size:17px;font-weight:600;border-radius:12px;box-shadow:0 4px 12px rgba(0,119,204,.22)}
+button.link{font-size:15px;font-weight:600}
+.small-btn{font-size:13px;padding:6px 10px}
+.muted.small,.small{font-size:13px}
+.hint{font-size:13px}
+.err{font-size:14px;font-weight:600}
+
+/* 登入 */
+.login-hero{padding:40px 24px 60px}
+.login-hero img.logo{width:80px;height:80px;border-radius:20px}
+.login-hero h1{font-size:26px;margin:12px 0 2px}
+.login-hero .sub{font-size:15px}
+.login-fields{padding:18px 16px 16px;border-radius:18px}
+.login-fields input{margin-bottom:12px;padding-left:46px;background-size:20px 20px}
+#enter::after{width:18px;height:18px}
+
+/* 上方狀態列與分頁 */
+.topbar{padding:8px 14px;min-height:48px}
+.conn{font-size:14px;font-weight:600}
+.dot{width:10px;height:10px}
+.me{font-size:14px;font-weight:600}
+.me .link{font-size:14px}
+.tabs{margin:8px 12px 6px;padding:4px;gap:4px;border-radius:14px}
+.tabs button{min-height:38px;font-size:15px;font-weight:600;border-radius:10px;padding:4px}
+.list li{min-height:48px;padding:9px 14px;margin-bottom:6px;border-radius:12px;font-size:16px;font-weight:500}
+.list li .meta{font-size:13px;font-weight:400}
+.av{width:34px;height:34px}
+.av::before{inset:6px}
+.av.on::after{width:11px;height:11px}
+.role-badge{font-size:12px;padding:2px 8px}
+.panel#tab-members > .muted.small,#tab-dms > .muted.small{padding:8px 12px;border-radius:10px}
+
+/* 對講主畫面（大圓形對講鍵維持原本大小） */
+.target-label{font-size:18px;font-weight:600}
+.talk-status{font-size:15px;min-height:22px}
+#pttText{font-size:22px;font-weight:700}
+.mode-chip{font-size:14px;font-weight:600;min-height:36px;padding:4px 16px;margin-top:8px}
+.sos{min-height:48px;margin-top:10px;border-radius:12px;font-size:16px}
+.call-dispatch{margin-top:10px;min-height:48px;border-radius:12px;font-size:16px}
+.call-dispatch::before{width:20px;height:20px}
+.caption-live{font-size:15px}
+.stt-hint{font-size:12px}
+
+/* 訊息與照片 */
+.history-head strong{font-size:17px}
+.history-head .muted.small{font-size:12px}
+.chat li{grid-template-columns:36px 1fr;column-gap:10px;padding:8px 10px;margin-bottom:6px;border-radius:12px}
+.chat li::before{width:36px;height:36px;background-size:22px 22px}
+.chat .meta{font-size:12px;font-weight:600}
+.chat .body{font-size:15px;line-height:1.45}
+.chat-form #chatInput{min-height:44px;padding-left:16px}
+.photo-btn{width:44px;height:44px}
+.photo-btn::before{width:22px;height:22px}
+.send-btn{min-height:44px;padding:0 16px;font-size:15px;font-weight:600}
+.last-talk{font-size:13px}
+.hist li{font-size:15px;min-height:40px}
+.hist .when{font-size:12px}
+
+/* 設定 */
+.settings-h{font-size:16px;margin:18px 4px 8px}
+.settings-btn{min-height:48px;margin:6px 0;padding:10px 14px;font-size:15px;border-radius:12px}
+.settings-btn::after{width:18px;height:18px}
+.mode-btn{font-size:16px;min-height:56px;padding:10px 14px;border-radius:12px}
+.mode-btn span{font-size:13px}
+.big-chk{font-size:15px;font-weight:500;padding:10px 14px;border-radius:12px}
+.big-chk small{font-size:12px}
+.big-chk input[type=checkbox]{width:50px;height:30px}
+.big-chk input[type=checkbox]::after{width:24px;height:24px}
+.big-chk input[type=checkbox]:checked::after{left:23px}
+.theme-row{padding:6px 14px;border-radius:12px;font-size:15px;font-weight:500}
+#tab-settings > p > a.link{font-size:15px}
+.call-item{font-size:14px}
+.switch{font-size:14px;font-weight:500}
+
+/* 警報、對話框、提示 */
+.alert-btn{font-size:17px;min-height:48px}
+.modal-card textarea{font-size:15px}
+.toast{font-size:15px;font-weight:500;padding:10px 16px}
