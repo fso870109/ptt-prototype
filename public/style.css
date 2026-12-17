@@ -439,3 +439,19 @@ button.link{font-size:15px;font-weight:600}
 .alert-btn{font-size:17px;min-height:48px}
 .modal-card textarea{font-size:15px}
 .toast{font-size:15px;font-weight:500;padding:10px 16px}
+
+/* ===== 2026-12-17 第二次調整：對講鍵文字不切斷、按鈕更精簡、避免系統字級放大 ===== */
+html{-webkit-text-size-adjust:100%;text-size-adjust:100%}
+#pttText{font-size:18px;font-weight:600;letter-spacing:0;line-height:1.3;padding:0 10px;word-break:keep-all;overflow-wrap:normal}
+.ptt{gap:6px}
+.ptt-icon{width:54px;height:54px}
+.sos,.call-dispatch{width:min(100%,300px);min-height:44px;font-size:15px;font-weight:600;border-radius:12px;box-shadow:none}
+.sos{margin-top:10px}
+.call-dispatch{margin-top:8px}
+.sos-text,.sos{letter-spacing:0}
+.stt-hint{margin-top:8px;line-height:1.45;padding-bottom:4px}
+.ptt-wrap{padding-bottom:calc(12px + env(safe-area-inset-bottom))}
+/* 沒有即時字幕時不保留空白，讓下方說明文字在手機一屏內看得完整 */
+.caption-slot:has(> #captionLive.hidden){min-height:0;margin-bottom:0}
+.ptt{margin-top:12px;margin-bottom:6px}
+.meter{margin-top:16px}

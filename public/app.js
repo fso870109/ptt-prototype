@@ -902,7 +902,7 @@ function updateTalkStatus() {
   if (!S.pressing) {
     const busy = S.activeTalks.get(currentConv());
     btn.classList.toggle('busy', !!(busy && busy.from !== S.myId));
-    const idle = store.talkMode === 'lock' ? '點一下開始講\n長按也能講' : store.talkMode === 'vox' ? (S.vox.armed ? '🎧 聲控待命中\n點一下關閉' : '點一下開啟聲控\n長按可直接講') : '按住講話';
+    const idle = store.talkMode === 'lock' ? '點一下開始講\n長按也能講' : store.talkMode === 'vox' ? (S.vox.armed ? '🎧 聲控待命中\n點一下關閉' : '點一下開聲控\n長按直接講') : '按住講話';
     $('#pttText').textContent = listen ? '只聽（不能發話）' : busy && busy.from !== S.myId ? `${busy.fromName} 正在說話` : idle;
   }
 }
