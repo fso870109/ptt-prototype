@@ -1,7 +1,7 @@
 // Service Worker：讓 PWA 可安裝、斷網時至少能打開畫面。
 // 採「網路優先」：有網路一律拿最新版；只有連不上時才用快取。
 // 只快取本站的靜態檔（網頁、程式、樣式、圖示），API、語音連線、照片一律不快取。
-const C = 'geelo-v16';
+const C = 'geelo-v17';
 const SHELL = ['/', '/app.js', '/style.css', '/tokenstore.js', '/theme.js', '/manifest.webmanifest', '/icon.svg'];
 const STATIC = /\.(?:html|js|mjs|css|svg|png|webp|ico|webmanifest|wasm)$/;
 self.addEventListener('install', e => {

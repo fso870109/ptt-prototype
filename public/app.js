@@ -65,7 +65,6 @@ const S = {
   talkStartedAt: 0, maxMs: 60000, talkTimer: null,
   vox: { armed: false, conv: '', aboveSince: 0, lastLoud: 0, cooldownUntil: 0, needSilence: false, preroll: [] },
   alerts: new Map(), ackedAlerts: new Set(), locs: new Map(),
-  chat: [], chatConv: '', chatQueue: [],
 };
 function speechEngine() { return window.SpeechRecognition || window.webkitSpeechRecognition || null; }
 function updateSttHint() {
@@ -628,7 +627,7 @@ function updateConnQuality() {
   $('#connDot').className = 'dot ' + cls;
   $('#connText').textContent = '已連線 · ' + q;
   const sc = $('#settingsConn');
-  if (sc) sc.textContent = $('#connText').textContent + (S.chatQueue.length ? ` · 待重送 ${S.chatQueue.length} 則文字` : '');
+  if (sc) sc.textContent = $('#connText').textContent;
 }
 function setConn(state, text) {
   $('#connDot').className = 'dot ' + state;
@@ -754,7 +753,6 @@ function handle(m) {
         else { S.target = null; renderTarget(); } }
       if (store.shareLoc) { $('#shareLoc').checked = true; if (geoWatch === null) startLoc(); else sendLoc(true); }
       renderActivity();
-      flushChatQueue();
       break;
     case 'pong':
       S.lastPong = Date.now();
@@ -845,11 +843,6 @@ function handle(m) {
     case 'alert_end': S.alerts.delete(m.id); renderAlerts(); toast(`✅ 警報已由 ${m.by} 解除`); break;
     case 'caption':
       if (m.conv === currentConv() || S.activeTalks.has(m.conv)) showCaptionLive(m);
-      break;
-    case 'chat':
-      if (m.message && m.message.conv === currentConv()) {
-        if (!S.chat.some(x => x.id === m.message.id)) { S.chat.push(m.message); renderChat(); }
-      }
       break;
     case 'queue_self':
       S.dispatchCall = m.item;
@@ -956,73 +949,9 @@ function renderActivity() {
   $('#lastTalk').textContent = lt ? `最近說話：${lt.from === S.myId ? '我' : lt.fromName} · ${fmtTime(lt.ts)} · ${(lt.durMs / 1000).toFixed(1)} 秒` : '這裡還沒有人說話';
   const items = S.log.filter(x => x.conv === conv).slice(-30).reverse();
   $('#activityList').innerHTML = items.map(x => x.note ? `<li class="muted"><span>⚠️ ${esc(x.note)}</span><span class="when">${fmtTime(x.ts)}</span></li>` : `<li class="${x.from === S.myId ? 'mine' : ''}"><span class="who">${esc(x.from === S.myId ? '我' : x.fromName)}</span><span class="when">${fmtTime(x.ts)} · ${(x.durMs / 1000).toFixed(1)} 秒</span></li>`).join('') || '<li class="muted">本次開啟後還沒有對講</li>';
-  if (conv !== S.chatConv) loadChat(conv);
 }
 
 function authHeaders() { return { Authorization: 'Bearer ' + store.token }; }
-async function loadChat(conv) {
-  conv = conv || currentConv();
-  S.chatConv = conv;
-  if (!conv || !store.token) { S.chat = []; renderChat(); return; }
-  try {
-    const r = await fetch('/api/messages?conv=' + encodeURIComponent(conv) + '&limit=100', { headers: authHeaders(), cache: 'no-store' });
-    if (!r.ok) throw new Error(r.status);
-    const j = await r.json();
-    if (conv !== currentConv()) return;
-    S.chat = j.messages || [];
-    renderChat();
-  } catch { if (conv === currentConv()) { S.chat = []; renderChat(); } }
-}
-const photoUrlCache = new Map();
-async function photoSrc(id) {
-  if (photoUrlCache.has(id)) return photoUrlCache.get(id);
-  const r = await fetch('/api/photos/' + id, { headers: authHeaders() });
-  if (!r.ok) return '';
-  const url = URL.createObjectURL(await r.blob());
-  photoUrlCache.set(id, url);
-  return url;
-}
-// 聊天清單：只在換對話或清單被重設時整個重畫；之後新訊息只「加在最後面」，
-// 而且只有原本就看著最底下時才自動捲到底（往上翻舊訊息時不會被拉走）
-const ChatView = { conv: null, ids: [] };
-function chatItemHtml(m) {
-  const mine = m.from === S.myId;
-  const who = `<div class="meta">${esc(mine ? '我' : m.fromName)} · ${fmtTime(m.ts)}</div>`;
-  if (m.kind === 'photo') return `<li class="${mine ? 'mine' : ''}" data-mid="${esc(m.id)}">${who}<img data-photo="${esc(m.photoId)}" alt="照片"></li>`;
-  if (m.kind === 'caption') return `<li class="${mine ? 'mine' : ''} caption" data-mid="${esc(m.id)}">${who}<div class="body"><span class="badge">字幕</span>${esc(m.text)}</div></li>`;
-  return `<li class="${mine ? 'mine' : ''}" data-mid="${esc(m.id)}">${who}<div class="body">${esc(m.text)}</div></li>`;
-}
-function loadChatPhotos(root) {
-  root.querySelectorAll('img[data-photo]:not([data-loaded])').forEach(img => {
-    img.dataset.loaded = '1';
-    photoSrc(img.dataset.photo).then(src => { if (src) img.src = src; });
-  });
-}
-function renderChat() {
-  const el = $('#chatList'); if (!el) return;
-  const conv = currentConv();
-  if (!conv) { el.innerHTML = '<li class="muted">請先選擇頻道或私人對講</li>'; ChatView.conv = null; ChatView.ids = []; return; }
-  const ids = S.chat.map(m => m.id);
-  const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 60;
-  const prefixSame = ChatView.conv === conv && ChatView.ids.length > 0 && ChatView.ids.length <= ids.length && ChatView.ids.every((id, i) => ids[i] === id);
-  if (prefixSame) {
-    const added = S.chat.slice(ChatView.ids.length);
-    if (!added.length) return;
-    const tmp = document.createElement('ul'); tmp.innerHTML = added.map(chatItemHtml).join('');
-    const frag = document.createDocumentFragment(); while (tmp.firstChild) frag.appendChild(tmp.firstChild);
-    el.appendChild(frag);
-    loadChatPhotos(el);
-    ChatView.ids = ids;
-    const lastMine = added.some(m => m.from === S.myId);
-    if (atBottom || lastMine) el.scrollTop = el.scrollHeight;
-    return;
-  }
-  const switched = ChatView.conv !== conv;
-  el.innerHTML = S.chat.map(chatItemHtml).join('') || '<li class="muted">還沒有文字或照片。語音不會出現在這裡。</li>';
-  loadChatPhotos(el);
-  ChatView.conv = conv; ChatView.ids = ids;
-  if (switched || atBottom) el.scrollTop = el.scrollHeight;
-}
 async function compressImage(file) {
   const bmp = await createImageBitmap(file);
   const max = 1280;
@@ -1040,45 +969,6 @@ async function compressImage(file) {
   let bin = ''; for (let i = 0; i < buf.length; i++) bin += String.fromCharCode(buf[i]);
   return { mime: blob.type || type, data: btoa(bin), bytes: blob.size };
 }
-async function sendChatText(text, convOpt) {
-  const conv = convOpt || currentConv(); if (!conv) return toast('請先選擇頻道');
-  text = String(text || '').trim(); if (!text) return;
-  if (!S.connected || !store.token) {
-    S.chatQueue.push({ text, conv });
-    EventLog.add('chat', 'queued while offline n=' + S.chatQueue.length);
-    toast('目前斷線，文字會在重連後自動送出（' + S.chatQueue.length + '）');
-    return;
-  }
-  try {
-    const r = await fetch('/api/messages', { method: 'POST', headers: { ...authHeaders(), 'Content-Type': 'application/json' }, body: JSON.stringify({ conv, text }) });
-    const j = await r.json().catch(() => ({}));
-    if (!r.ok) return toast(j.message || '送出失敗');
-    if (j.message && conv === currentConv() && !S.chat.some(x => x.id === j.message.id)) { S.chat.push(j.message); renderChat(); }
-    EventLog.add('chat', 'sent');
-  } catch (err) {
-    S.chatQueue.push({ text, conv });
-    EventLog.add('chat', 'queue after error');
-    toast('送出失敗，已加入重送佇列');
-  }
-}
-async function flushChatQueue() {
-  if (!S.chatQueue.length || !S.connected) return;
-  const q = S.chatQueue.splice(0);
-  EventLog.add('chat', 'flush ' + q.length);
-  for (const item of q) await sendChatText(item.text, item.conv);
-}
-async function sendChatPhoto(file) {
-  const conv = currentConv(); if (!conv) return toast('請先選擇頻道');
-  toast('壓縮照片中…');
-  let packed;
-  try { packed = await compressImage(file); } catch (e) { return toast(e.message || '無法處理照片'); }
-  const r = await fetch('/api/photos', { method: 'POST', headers: { ...authHeaders(), 'Content-Type': 'application/json' }, body: JSON.stringify({ conv, data: packed.data }) });
-  const j = await r.json().catch(() => ({}));
-  if (!r.ok) return toast(j.message || '上傳失敗');
-  if (j.message && !S.chat.some(x => x.id === j.message.id)) { S.chat.push(j.message); renderChat(); }
-}
-
-
 
 // ---------- 講話方式設定 ----------
 document.querySelectorAll('#talkModeGrid [data-mode]').forEach(b => b.addEventListener('click', () => { setTalkMode(b.dataset.mode); toast('講話方式：' + TALK_MODE_LABEL[b.dataset.mode]); }));
@@ -1104,12 +994,6 @@ document.querySelectorAll('.tabs button').forEach(b => b.addEventListener('click
 $('#channelList').addEventListener('click', (e) => { const li = e.target.closest('li[data-ch]'); if (!li) return; if (li.dataset.ch === S.channel) { const c = S.channels.find(x => x.id === S.channel); S.target = { type: 'channel', id: S.channel, name: c ? c.name : '' }; renderTarget(); renderActivity(); } else wsSend({ t: 'join', channel: li.dataset.ch }); });
 ['#memberList', '#otherList', '#dmList'].forEach(sel => $(sel).addEventListener('click', (e) => { const li = e.target.closest('li[data-uid]'); if (li) openDm(li.dataset.uid, li.dataset.name); }));
 $('#backToChannel').addEventListener('click', () => { const c = S.channels.find(x => x.id === S.channel); S.target = { type: 'channel', id: S.channel, name: c ? c.name : '' }; renderTarget(); renderActivity(); });
-$('#chatForm').addEventListener('submit', (e) => { e.preventDefault(); const t = $('#chatInput').value; $('#chatInput').value = ''; sendChatText(t).catch(err => toast(err.message)); });
-$('#chatPhoto').addEventListener('change', (e) => {
-  const f = e.target.files && e.target.files[0]; e.target.value = '';
-  if (f) sendChatPhoto(f).catch(err => toast(err.message));
-});
-$('#chatList').addEventListener('click', (e) => { if (e.target.tagName === 'IMG' && e.target.src) window.open(e.target.src, '_blank'); });
 $('#logout').addEventListener('click', async () => {
   try { await fetch('/api/logout', { method: 'POST', headers: { Authorization: 'Bearer ' + store.token } }); } catch {}
   stopLoc(); GeeloToken.clear().finally(() => location.reload());
